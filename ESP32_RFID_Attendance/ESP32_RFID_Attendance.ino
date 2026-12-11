@@ -54,9 +54,12 @@
 #include <Preferences.h>
 #include <LittleFS.h>
 #include "esp_partition.h"
+#include "esp_littlefs.h"
 #include <time.h>
 #include <sys/time.h>
 #include <vector>
+#include "SessionStore.h"
+#include <limits.h>
 
 // -----------------------------------------------------------------------------
 // Pin Configuration
@@ -91,6 +94,8 @@ bool showLcdWifiGuide = true;
 uint8_t lcdActiveBrightness = 255;        // 10..255 (Default 255 = 100% full brightness)
 uint8_t lcdDimBrightness = 50;            // ~20% dim brightness
 unsigned long lcdDimDurationMs = 10000UL; // 10s dim warning before complete sleep (0 = disabled)
+bool lcdTestRunning = false;
+unsigned long lcdTestStart = 0;
 uint8_t currentLcdPwm = 255;
 bool lcdIsDimmed = false;
 bool lcdManualSleep = false; // When true, manual screen sleep is active until wakeLcd()
@@ -121,31 +126,20 @@ struct RegisteredCard {
   String regDate;
 };
 
-struct SavedSessionItem {
-  String id;
-  String title;
-  String type;
-  String dateStr;
-  String saveTime;
-  int attendeeCount;
-  int graceMinutes;
-};
-std::vector<SavedSessionItem> sessionHistory;
-String lastSavedSessionId = "";
-String activeResumedSessionId = "";
+bool fsMounted = false;
+bool pendingCardBackup = false;
+bool cardRegistryReadable = true;
+constexpr char ATTENDANCE_FS_PATH[] = "/littlefs";
+constexpr char ATTENDANCE_FS_LABEL[] = "spiffs";
+attendance::SessionStore sessions(ATTENDANCE_FS_PATH, []() -> int64_t {
+  size_t total = 0, used = 0;
+  if (esp_littlefs_info(ATTENDANCE_FS_LABEL, &total, &used) != ESP_OK || used > total) return -1;
+  return (int64_t)(total - used);
+}, [](const attendance::Session& s) {
+  Serial.printf("[STORAGE] Removed oldest completed session: %s (%s)\n", s.title.c_str(), s.id.c_str());
+});
 bool isLcdInIdleState = false;
 const uint8_t LCD_MIN_IDLE_PWM = 20;
-
-struct AttendanceRecord {
-  String uid;
-  String name;
-  String studentId;
-  String inTime;
-  String outTime;
-  time_t inTimestamp;
-  time_t outTimestamp;
-  String status;
-};
 
 struct LastScan {
   String uid;
@@ -162,7 +156,7 @@ struct LastScan {
 // Global State Variables
 // -----------------------------------------------------------------------------
 std::vector<RegisteredCard> registeredCards;
-std::vector<AttendanceRecord> attendanceRecords;
+
 
 bool isTimeSet = false;
 bool sessionActive = false;
@@ -174,7 +168,7 @@ bool requireRegistration = true; // Reject unknown cards if true
 bool isSettingsOpen = false; // True when Settings/Modal is open on client
 bool isRegistrationTab = false; // True when user is actively in single/batch card registration
 
-enum RegState { REG_IDLE, REG_WAITING, REG_SUCCESS, REG_SAME_CARD, REG_CONFLICT, REG_TIMEOUT, REG_CANCELLED };
+enum RegState { REG_IDLE, REG_WAITING, REG_SUCCESS, REG_SAME_CARD, REG_CONFLICT, REG_TIMEOUT, REG_CANCELLED, REG_STORAGE_ERROR };
 RegState regState = REG_IDLE;
 
 enum RgbFeedbackType {
@@ -194,6 +188,7 @@ String regResultMsg = "";
 unsigned long regStartMillis = 0;
 const unsigned long REG_TIMEOUT_MS = 30000;
 
+String lastProcessedCardUid;
 unsigned long lastCardTapMillis = 0;
 unsigned long cardDebounceMs = 1500;
 unsigned long ledOffMillis = 0;
@@ -204,19 +199,8 @@ LastScan lastScan = {"", "", "", "", false, false, "System ready", 0};
 // Helper: String JSON / CSV Escaping
 // -----------------------------------------------------------------------------
 String escapeJson(const String& s) {
-  String out = "";
-  out.reserve(s.length() + 8);
-  for (size_t i = 0; i < s.length(); i++) {
-    char c = s[i];
-    if (c == '"') out += "\"";
-    else if (c == '\\') out += "\\\\";
-    else if (c == '\n') out += "\\n";
-    else if (c == '\r') out += "\\r";
-    else if (c == '\t') out += "\\t";
-    else if ((uint8_t)c < 32) continue; // Drop non-printable control chars to ensure valid JSON
-    else out += c;
-  }
-  return out;
+  std::string quoted = attendance::jsonQuote(s.c_str());
+  return String(quoted.data() + 1, quoted.size() - 2);
 }
 
 String escapeCsv(const String& s) {
@@ -306,7 +290,7 @@ String getCurrentTime12h() {
   return String(buf);
 }
 
-// Compact 12-hour time for 16x2 LCD standby clock (e.g. "04:56 PM")
+// Compact 12-hour time for the 16x2 LCD standby clock (e.g. "04:56PM")
 String getLcdTime12h() {
   if (!isTimeSet) {
     return "--:--";
@@ -315,8 +299,45 @@ String getLcdTime12h() {
   struct tm timeinfo;
   gmtime_r(&now, &timeinfo);
   char buf[16];
-  strftime(buf, sizeof(buf), "%I:%M %p", &timeinfo);
+  strftime(buf, sizeof(buf), "%I:%M%p", &timeinfo);
   return String(buf);
+}
+
+String reportTime(const String& value) {
+  // Historical rows can have a date before the time or include seconds and an AM/PM suffix.
+  int colon = value.indexOf(':');
+  if (colon < 1) return value;
+  int start = colon;
+  while (start > 0 && isDigit(value[start - 1])) --start;
+
+  int hour, minute, consumed = 0;
+  if (colon - start > 2 || sscanf(value.c_str() + start, "%2d:%2d%n", &hour, &minute, &consumed) != 2 ||
+      consumed != colon - start + 3 || hour < 0 || minute < 0 || minute > 59) return value;
+  int suffixStart = start + consumed;
+  if (value[suffixStart] == ':' && isDigit(value[suffixStart + 1]) && isDigit(value[suffixStart + 2])) suffixStart += 3;
+  String suffix = value.substring(suffixStart);
+  suffix.trim();
+  suffix.toUpperCase();
+  if (suffix.isEmpty() && hour <= 23) suffix = hour < 12 ? "AM" : "PM";
+  else if ((suffix != "AM" && suffix != "PM") || hour < 1 || hour > 12) return value;
+  if (hour % 12 == 0) hour = 12;
+  else hour %= 12;
+  char shown[12];
+  snprintf(shown, sizeof(shown), "%02d:%02d%s", hour, minute, suffix.c_str());
+  return String(shown);
+}
+
+String reportDateTime(const String& value) {
+  // Card registrations and legacy imports can be date-only or include a time.
+  int year, month, day, consumed = 0;
+  if (sscanf(value.c_str(), "%4d-%2d-%2d%n", &year, &month, &day, &consumed) != 3 || consumed != 10 ||
+      month < 1 || month > 12 || day < 1 || day > 31) return value;
+  const char* const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  String date = String(months[month - 1]) + " " + String(day) + ", " + String(year);
+  String time = value.substring(consumed);
+  time.trim();
+  if (!time.isEmpty()) date += " " + reportTime(time);
+  return date;
 }
 
 // -----------------------------------------------------------------------------
@@ -462,12 +483,13 @@ void applyLcdPwm(uint8_t pwm) {
 }
 
 void wakeLcd() {
+  lcdTestRunning = false;
   lcdManualSleep = false;
   isLcdInIdleState = false;
   lastLcdActivity = millis();
   lcdIsDimmed = false;
   applyLcdPwm(lcdActiveBrightness);
-  if (lcdAvailable) {
+  if (lcdAvailable && lcdActiveBrightness) {
     lcd.backlight();
     lcdBacklightOn = true;
     lastLcdIdleUpdate = 0; // Trigger instant redraw on next loop
@@ -476,6 +498,7 @@ void wakeLcd() {
 }
 
 void sleepLcd() {
+  lcdTestRunning = false;
   lcdManualSleep = true;
   lcdIsDimmed = false;
   applyLcdPwm(0);
@@ -488,6 +511,16 @@ void sleepLcd() {
 }
 
 void checkLcdStandbyTimeout() {
+  if (lcdTestRunning) {
+    unsigned long elapsed = millis() - lcdTestStart;
+    if (elapsed < 900) {
+      uint8_t level = elapsed % 450 < 200 ? 30 : 255;
+      if (level != currentLcdPwm) applyLcdPwm(level);
+      return;
+    }
+    lcdTestRunning = false;
+    applyLcdPwm(lcdActiveBrightness);
+  }
   // If manual sleep is triggered from UI, stay asleep!
   if (lcdManualSleep) {
     if (currentLcdPwm != 0) {
@@ -496,7 +529,7 @@ void checkLcdStandbyTimeout() {
     return;
   }
 
-  if (millis() < lcdMessageUntil) {
+  if (lcdMessageUntil && (int32_t)(lcdMessageUntil - millis()) > 0) {
     // Keep showing temporary attendance/test message
     if (currentLcdPwm != lcdActiveBrightness) {
       applyLcdPwm(lcdActiveBrightness);
@@ -505,7 +538,8 @@ void checkLcdStandbyTimeout() {
     return;
   }
 
-  if (regState != REG_IDLE) {
+  lcdMessageUntil = 0;
+  if (regState == REG_WAITING) {
     lastLcdActivity = millis(); // Never sleep while registering cards
     if (currentLcdPwm != lcdActiveBrightness) {
       applyLcdPwm(lcdActiveBrightness);
@@ -527,14 +561,14 @@ void checkLcdStandbyTimeout() {
   if (elapsed >= lcdStandbyTimeoutMs) {
     // Standby / IDLE state reached:
     // Backlight set to MINIMUM brightness (faint glow, not completely turned off)
-    if (!isLcdInIdleState || currentLcdPwm != LCD_MIN_IDLE_PWM) {
+    if (!isLcdInIdleState || currentLcdPwm != std::min(lcdActiveBrightness, LCD_MIN_IDLE_PWM)) {
       isLcdInIdleState = true;
       lcdIsDimmed = false;
       lcdBacklightOn = true;
       if (lcdAvailable) {
         lcd.backlight();
       }
-      applyLcdPwm(LCD_MIN_IDLE_PWM);
+      applyLcdPwm(std::min(lcdActiveBrightness, LCD_MIN_IDLE_PWM));
       Serial.println("[LCD] Standby timeout reached -> Switched to IDLE STATE (minimum backlight).");
     }
   } else {
@@ -547,7 +581,7 @@ void checkLcdStandbyTimeout() {
       // Screen is currently in pre-sleep dim warning phase
       unsigned long dimElapsed = elapsed - (lcdStandbyTimeoutMs - effectiveDimMs);
       float factor = (float)dimElapsed / (float)effectiveDimMs; // 0.0 to 1.0
-      uint8_t targetPwm = (uint8_t)roundf((float)lcdActiveBrightness * (1.0f - factor) + (float)lcdDimBrightness * factor);
+      uint8_t targetPwm = (uint8_t)roundf((float)lcdActiveBrightness * (1.0f - factor) + (float)std::min(lcdActiveBrightness, lcdDimBrightness) * factor);
       if (targetPwm != currentLcdPwm) {
         applyLcdPwm(targetPwm);
       }
@@ -618,7 +652,7 @@ void showLcdRegistered(const String& attendeeName) {
 bool isSameCandidate(const String& cardName, const String& cardId, const String& candName, const String& candId) {
   String cId = cardId; cId.trim();
   String cdId = candId; cdId.trim();
-  if (cId.length() > 0 && cdId.length() > 0 && cId.equalsIgnoreCase(cdId)) return true;
+  if (cId.length() && cdId.length()) return cId.equalsIgnoreCase(cdId);
 
   String cName = cardName; cName.trim();
   String cdName = candName; cdName.trim();
@@ -630,7 +664,7 @@ bool isSameCandidate(const String& cardName, const String& cardId, const String&
     String cur = "";
     for (size_t i = 0; i < s.length(); i++) {
       char ch = s[i];
-      if (isalnum(ch)) {
+      if (isalnum((unsigned char)ch)) {
         cur += ch;
       } else if (cur.length() > 0) {
         tokens.push_back(cur);
@@ -677,7 +711,7 @@ void showLcdCardConflict(const String& existingOwner) {
 
 void updateLcdIdle() {
   if (!lcdAvailable || !lcdBacklightOn || currentLcdPwm == 0) return;
-  if (millis() < lcdMessageUntil) return; // Keep showing attendance message for 1.5s!
+  if (lcdMessageUntil && (int32_t)(lcdMessageUntil - millis()) > 0) return; // Keep showing attendance message for 1.5s!
 
   if (millis() - lastLcdIdleUpdate < 1000) return; // Refresh once per second
   lastLcdIdleUpdate = millis();
@@ -1012,327 +1046,195 @@ String formatUID(MFRC522::Uid *uid) {
 // -----------------------------------------------------------------------------
 // LittleFS Session History Storage
 // -----------------------------------------------------------------------------
-void loadHistoryIndex() {
-  sessionHistory.clear();
-  String idxPath = "/history_idx.txt";
-  if (!LittleFS.exists(idxPath.c_str())) {
-    idxPath = "history_idx.txt";
-  }
-  if (!LittleFS.exists(idxPath.c_str())) {
-    return;
-  }
-  File f = LittleFS.open(idxPath.c_str(), "r");
-  if (!f) return;
-  while (f.available()) {
-    String line = f.readStringUntil('\n');
-    line.trim();
-    if (line.length() == 0) continue;
-    char delim = '\t';
-    if (line.indexOf('\t') == -1 && line.indexOf(',') != -1) delim = ',';
-    int t1 = line.indexOf(delim);
-    int t2 = line.indexOf(delim, t1 + 1);
-    int t3 = line.indexOf(delim, t2 + 1);
-    int t4 = line.indexOf(delim, t3 + 1);
-    int t5 = line.indexOf(delim, t4 + 1);
-    int t6 = (t5 != -1) ? line.indexOf(delim, t5 + 1) : -1;
-    if (t1 != -1 && t2 != -1 && t3 != -1 && t4 != -1) {
-      SavedSessionItem item;
-      item.id = line.substring(0, t1);
-      item.title = line.substring(t1 + 1, t2);
-      item.type = line.substring(t2 + 1, t3);
-      item.dateStr = line.substring(t3 + 1, t4);
-      if (t5 != -1) {
-        item.saveTime = line.substring(t4 + 1, t5);
-        if (t6 != -1) {
-          item.attendeeCount = line.substring(t5 + 1, t6).toInt();
-          item.graceMinutes = line.substring(t6 + 1).toInt();
-        } else {
-          item.attendeeCount = line.substring(t5 + 1).toInt();
-          item.graceMinutes = 0;
-        }
-      } else {
-        item.saveTime = line.substring(t4 + 1);
-        item.attendeeCount = 0;
-        item.graceMinutes = 0;
-      }
-      item.id.trim();
-      item.title.trim();
-      item.type.trim();
-      item.dateStr.trim();
-      item.saveTime.trim();
-      sessionHistory.push_back(item);
-    }
-  }
-  f.close();
-  Serial.printf("[LITTLEFS] Loaded %d sessions from history index.\n", sessionHistory.size());
+void apiError(int code, const String& message) {
+  server.send(code, "application/json", "{\"success\":false,\"message\":\"" + escapeJson(message) + "\"}");
 }
 
-void saveHistoryIndex() {
-  File f = LittleFS.open("/history_idx.txt", "w");
-  if (!f) {
-    f = LittleFS.open("history_idx.txt", "w");
-  }
-  if (!f) {
-    Serial.println("[LITTLEFS] Failed to open /history_idx.txt for writing");
-    return;
-  }
-  for (const auto& item : sessionHistory) {
-    f.printf("%s\t%s\t%s\t%s\t%s\t%d\t%d\n",
-             sanitizeField(item.id).c_str(),
-             sanitizeField(item.title).c_str(),
-             sanitizeField(item.type).c_str(),
-             sanitizeField(item.dateStr).c_str(),
-             sanitizeField(item.saveTime).c_str(),
-             item.attendeeCount,
-             item.graceMinutes);
-  }
-  f.flush();
-  f.close();
+void storageError() {
+  int code = sessions.available ? 500 : 503;
+  if (sessions.errorNumber == ENOSPC || sessions.errorNumber == ENOMEM) code = 507;
+  apiError(code, sessions.error.empty() ? "Attendance storage is unavailable." : sessions.error.c_str());
 }
 
-String saveCurrentSessionToHistory() {
-  String id;
-  bool isUpdate = false;
-  SavedSessionItem* existingItem = nullptr;
-
-  if (activeResumedSessionId.length() > 0) {
-    for (auto& s : sessionHistory) {
-      if (s.id == activeResumedSessionId) {
-        existingItem = &s;
-        id = activeResumedSessionId;
-        isUpdate = true;
-        break;
-      }
-    }
+const esp_partition_t* attendancePartition() {
+  const esp_partition_t* partition = esp_partition_find_first(
+      ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, ATTENDANCE_FS_LABEL);
+  if (!partition) {
+    const esp_partition_t* fat = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "ffat");
+    sessions.error = fat ? "This device is using the FATFS partition scheme. " : "The attendance partition is missing. ";
+    sessions.error += "In Arduino IDE select No OTA (2MB APP/2MB SPIFFS) and upload again with Erase All Flash disabled.";
   }
+  return partition;
+}
 
-  if (!isUpdate) {
-    id = "sess_" + String((unsigned long)time(nullptr)) + "_" + String(millis() % 1000);
-  }
-
-  String dStr = isTimeSet ? getCurrentTimeString().substring(0, 10) : "Undated";
-  String sTime = getCurrentTime12h();
-
-  // Save session records to individual file using direct stream writes (avoiding printf buffer allocations)
-  String cleanId = id;
-  if (cleanId.startsWith("/")) cleanId = cleanId.substring(1);
-  String p1 = "/" + cleanId + ".txt";
-  String p2 = cleanId + ".txt";
-  File f = LittleFS.open(p1.c_str(), "w");
-  if (!f) f = LittleFS.open(p2.c_str(), "w");
-
-  if (f) {
-    for (const auto& r : attendanceRecords) {
-      String status = "Checked In";
-      if (r.status.length() > 0) status = r.status;
-      else if (r.inTime.length() > 0 && r.inTime != "--" && r.outTime.length() > 0 && r.outTime != "--") status = "Completed";
-      else if (r.outTime.length() > 0 && r.outTime != "--") status = "Checked Out";
-
-      f.print(sanitizeField(r.name));
-      f.print('\t');
-      f.print(sanitizeField(r.studentId));
-      f.print('\t');
-      f.print(sanitizeField(r.uid));
-      f.print('\t');
-      f.print(sanitizeField(r.inTime));
-      f.print('\t');
-      f.print(sanitizeField(r.outTime));
-      f.print('\t');
-      f.println(status);
-    }
-    f.flush();
-    f.close();
-    Serial.printf("[LITTLEFS] Successfully saved %d records to %s\n", (int)attendanceRecords.size(), p1.c_str());
-  } else {
-    Serial.printf("[LITTLEFS] ERROR: Could not open %s or %s for writing!\n", p1.c_str(), p2.c_str());
-  }
-
-  lastSavedSessionId = id;
-  activeResumedSessionId = id;
-
-  if (isUpdate && existingItem != nullptr) {
-    existingItem->title = sessionTitle.length() > 0 ? sessionTitle : "General Session";
-    existingItem->type = sessionType;
-    existingItem->dateStr = dStr;
-    existingItem->saveTime = sTime;
-    existingItem->attendeeCount = attendanceRecords.size();
-    existingItem->graceMinutes = sessionGraceMinutes;
-  } else {
-    SavedSessionItem item;
-    item.id = id;
-    item.title = sessionTitle.length() > 0 ? sessionTitle : "General Session";
-    item.type = sessionType;
-    item.dateStr = dStr;
-    item.saveTime = sTime;
-    item.attendeeCount = attendanceRecords.size();
-    item.graceMinutes = sessionGraceMinutes;
-
-    // Insert newest at top
-    sessionHistory.insert(sessionHistory.begin(), item);
-
-    // Dynamic flash storage: only purge oldest session if flash storage is critically low (< 16 KB)
-    while (sessionHistory.size() > 1 && LittleFS.totalBytes() > 0 && (LittleFS.totalBytes() - LittleFS.usedBytes() < 16384)) {
-      SavedSessionItem oldest = sessionHistory.back();
-      String oldPath = "/" + oldest.id + ".txt";
-      if (LittleFS.exists(oldPath.c_str())) {
-        LittleFS.remove(oldPath.c_str());
+bool mountAttendanceStorage() {
+  const esp_partition_t* partition = attendancePartition();
+  if (!partition) return false;
+  auto mount = [] { return LittleFS.begin(false, ATTENDANCE_FS_PATH, 10, ATTENDANCE_FS_LABEL); };
+  if (!mount()) {
+    esp_err_t readError = ESP_OK;
+    if (!attendance::partitionIsBlank(partition->size, [&](size_t offset, uint8_t* buf, size_t n) {
+      readError = esp_partition_read(partition, offset, buf, n);
+      return readError == ESP_OK;
+    })) {
+      if (readError != ESP_OK) {
+        sessions.error = "Could not read the attendance partition. ";
+        sessions.error += esp_err_to_name(readError);
       } else {
-        oldPath = oldest.id + ".txt";
-        if (LittleFS.exists(oldPath.c_str())) LittleFS.remove(oldPath.c_str());
+        sessions.error = "Cannot mount LittleFS. The attendance partition contains existing data and was preserved.";
       }
-      sessionHistory.pop_back();
-      Serial.printf("[LITTLEFS] Low flash space safeguard: Purged oldest session '%s' (ID: %s)\n",
-                    oldest.title.c_str(), oldest.id.c_str());
+      return false;
+    }
+    Serial.println("[FS] Initializing verified blank attendance partition.");
+    if (!LittleFS.format() || !mount()) {
+      sessions.error = "Could not initialize the blank attendance partition.";
+      return false;
     }
   }
+  Serial.printf("[FS] LittleFS mounted from %s at 0x%lx (%lu bytes).\n",
+                partition->label, (unsigned long)partition->address, (unsigned long)partition->size);
+  return true;
+}
 
-  saveHistoryIndex();
-  Serial.printf("[LITTLEFS] Saved session '%s' with %d attendees (ID: %s)\n",
-                sessionTitle.c_str(), (int)attendanceRecords.size(), id.c_str());
-  return id;
+String cardLine(const RegisteredCard& c) {
+  return sanitizeField(c.uid) + "\t" + sanitizeField(c.name) + "\t" + sanitizeField(c.studentId) + "\t" + sanitizeField(c.regDate);
+}
+
+bool parseCard(String entry, RegisteredCard& card) {
+  int first = entry.indexOf('\t');
+  if (first <= 0) return false;
+  int second = entry.indexOf('\t', first + 1);
+  int third = second < 0 ? -1 : entry.indexOf('\t', second + 1);
+  card.uid = entry.substring(0, first);
+  card.name = second < 0 ? entry.substring(first + 1) : entry.substring(first + 1, second);
+  if (second >= 0) card.studentId = third < 0 ? entry.substring(second + 1) : entry.substring(second + 1, third);
+  if (third >= 0) card.regDate = entry.substring(third + 1);
+  card.uid.trim(); card.uid.toUpperCase(); card.name.trim(); card.studentId.trim(); card.regDate.trim();
+  return card.uid.length() && card.name.length();
+}
+
+bool writeCardsFile() {
+  if (!fsMounted) return false;
+  const char* temp = "/littlefs/cards.tmp";
+  FILE* file = fopen(temp, "wb");
+  String header = "#cards2\t" + String(registeredCards.size()) + "\n";
+  bool ok = file && fwrite(header.c_str(), 1, header.length(), file) == header.length();
+  for (const auto& c : registeredCards) {
+    if (!ok) break;
+    String line = cardLine(c) + "\n";
+    ok = line.length() > 4 && fwrite(line.c_str(), 1, line.length(), file) == line.length();
+  }
+  if (attendance::syncClose(file, ok) && attendance::publishFile(temp, "/littlefs/cards.txt")) return true;
+  remove(temp);
+  return false;
+}
+
+bool writePendingCards() {
+  // One NVS blob is a single commit. Its presence takes precedence over an older cards.txt.
+  std::string data = "#cards2\n";
+  for (const auto& c : registeredCards) { data += cardLine(c).c_str(); data += '\n'; }
+  if (!prefs.begin("rfid_att", false)) return false;
+  bool ok = prefs.putBytes("pending", data.data(), data.size()) == data.size();
+  prefs.end();
+  if (ok) pendingCardBackup = true;
+  return ok;
 }
 
 void loadRegisteredCards() {
   registeredCards.clear();
-
-  // 1. Primary: Load from LittleFS file (/cards.txt or cards.txt)
-  String path = "/cards.txt";
-  if (!LittleFS.exists(path.c_str())) {
-    path = "cards.txt";
-  }
-  if (LittleFS.exists(path.c_str())) {
-    File f = LittleFS.open(path.c_str(), "r");
-    if (f) {
-      while (f.available()) {
-        String entry = f.readStringUntil('\n');
-        entry.trim();
-        if (entry.length() == 0) continue;
-        int t1 = entry.indexOf('\t');
-        int t2 = entry.indexOf('\t', t1 + 1);
-        int t3 = entry.indexOf('\t', t2 + 1);
-        if (t1 != -1) {
-          RegisteredCard c;
-          c.uid = entry.substring(0, t1);
-          if (t2 != -1) {
-            c.name = entry.substring(t1 + 1, t2);
-            if (t3 != -1) {
-              c.studentId = entry.substring(t2 + 1, t3);
-              c.regDate = entry.substring(t3 + 1);
-            } else {
-              c.studentId = entry.substring(t2 + 1);
-              c.regDate = "";
-            }
-          } else {
-            c.name = entry.substring(t1 + 1);
-          }
-          c.uid.trim();
-          c.name.trim();
-          c.studentId.trim();
-          c.regDate.trim();
-          registeredCards.push_back(c);
-        }
+  if (prefs.begin("rfid_att", true)) {
+    size_t length = prefs.getBytesLength("pending");
+    if (length) {
+      pendingCardBackup = true;
+      std::string data(length, '\0');
+      bool ok = prefs.getBytes("pending", &data[0], length) == length && data.compare(0, 8, "#cards2\n") == 0;
+      for (size_t pos = 8; ok && pos < length;) {
+        size_t end = data.find('\n', pos);
+        RegisteredCard c;
+        ok = end != std::string::npos && parseCard(String(data.data() + pos, end - pos), c);
+        if (ok) { registeredCards.push_back(c); pos = end + 1; }
       }
-      f.close();
-      Serial.printf("[LITTLEFS] Loaded %d registered cards from %s\n", (int)registeredCards.size(), path.c_str());
-    }
-  }
-
-  // 2. Dual-Layer Fallback: If LittleFS was empty or not mounted, load from NVS flash partition
-  if (registeredCards.empty()) {
-    prefs.begin("rfid_att", true);
-    int count = prefs.getInt("count", 0);
-    for (int i = 0; i < count; i++) {
-      String key = "c" + String(i);
-      String entry = prefs.getString(key.c_str(), "");
-      if (entry.length() > 0) {
-        int t1 = entry.indexOf('\t');
-        int t2 = entry.indexOf('\t', t1 + 1);
-        int t3 = entry.indexOf('\t', t2 + 1);
-        if (t1 != -1) {
-          RegisteredCard c;
-          c.uid = entry.substring(0, t1);
-          if (t2 != -1) {
-            c.name = entry.substring(t1 + 1, t2);
-            if (t3 != -1) {
-              c.studentId = entry.substring(t2 + 1, t3);
-              c.regDate = entry.substring(t3 + 1);
-            } else {
-              c.studentId = entry.substring(t2 + 1);
-              c.regDate = "";
-            }
-          } else {
-            c.name = entry.substring(t1 + 1);
-          }
-          c.uid.trim();
-          c.name.trim();
-          c.studentId.trim();
-          c.regDate.trim();
-          registeredCards.push_back(c);
-        }
-      }
+      prefs.end();
+      if (!ok) {
+        cardRegistryReadable = false;
+        registeredCards.clear();
+        sessions.notice = "Cannot read the pending card registry. Existing card data was preserved.";
+      } else if (fsMounted) saveRegisteredCards();
+      return;
     }
     prefs.end();
-    if (registeredCards.size() > 0) {
-      Serial.printf("[NVS] Loaded %d registered cards from NVS backup.\n", (int)registeredCards.size());
-      // Re-sync recovered NVS cards to LittleFS
-      String outPath = "/cards.txt";
-      File fOut = LittleFS.open(outPath.c_str(), "w");
-      if (!fOut) {
-        outPath = "cards.txt";
-        fOut = LittleFS.open(outPath.c_str(), "w");
-      }
-      if (fOut) {
-        for (size_t i = 0; i < registeredCards.size(); i++) {
-          fOut.printf("%s\t%s\t%s\t%s\n",
-                     sanitizeField(registeredCards[i].uid).c_str(),
-                     sanitizeField(registeredCards[i].name).c_str(),
-                     sanitizeField(registeredCards[i].studentId).c_str(),
-                     sanitizeField(registeredCards[i].regDate).c_str());
+  }
+  if (fsMounted) {
+    File file = LittleFS.open("/cards.txt", "r");
+    if (file) {
+      long expected = -1;
+      bool first = true, ok = true;
+      while (file.available()) {
+        String line = file.readStringUntil('\n');
+        if (first && line.startsWith("#cards2\t")) expected = line.substring(8).toInt();
+        else {
+          RegisteredCard c;
+          if (!parseCard(line, c)) { ok = false; break; }
+          registeredCards.push_back(c);
         }
-        fOut.flush();
-        fOut.close();
+        first = false;
       }
+      if (ok && (expected >= 0 ? (size_t)expected == registeredCards.size() : !registeredCards.empty())) return;
+      cardRegistryReadable = ok && expected < 0 && registeredCards.empty();
+      if (!cardRegistryReadable) sessions.notice = "Card registry is incomplete. Card changes require a valid backup.";
+      file.close();
     }
+  }
+  // Validate the complete mirror before replacing any readable legacy rows.
+  if (!prefs.begin("rfid_att", true)) return;
+  std::vector<RegisteredCard> restored;
+  int count = prefs.getBool("valid", true) ? prefs.getInt("count", -1) : -1;
+  for (int i = 0; i < count; ++i) {
+    RegisteredCard c;
+    if (!parseCard(prefs.getString(("c" + String(i)).c_str()), c)) break;
+    restored.push_back(c);
+  }
+  prefs.end();
+  if (count >= 0 && restored.size() == (size_t)count) {
+    registeredCards.swap(restored);
+    if (!cardRegistryReadable) sessions.notice = "Recovered the card registry from its NVS backup.";
+    cardRegistryReadable = true;
+    if (fsMounted) writeCardsFile();
   }
 }
 
-void saveRegisteredCards() {
-  // 1. Save to LittleFS with dual path fallback and explicit buffer flush
-  String path = "/cards.txt";
-  File f = LittleFS.open(path.c_str(), "w");
-  if (!f) {
-    path = "cards.txt";
-    f = LittleFS.open(path.c_str(), "w");
-  }
-  if (f) {
-    for (size_t i = 0; i < registeredCards.size(); i++) {
-      f.printf("%s\t%s\t%s\t%s\n",
-               sanitizeField(registeredCards[i].uid).c_str(),
-               sanitizeField(registeredCards[i].name).c_str(),
-               sanitizeField(registeredCards[i].studentId).c_str(),
-               sanitizeField(registeredCards[i].regDate).c_str());
-    }
-    f.flush();
-    f.close();
-    Serial.printf("[LITTLEFS] Saved %d registered cards to %s\n", (int)registeredCards.size(), path.c_str());
-  } else {
-    Serial.println("[LITTLEFS ERROR] Failed to write /cards.txt or cards.txt");
+bool saveRegisteredCards() {
+  if (!cardRegistryReadable) return false;
+  if (!writeCardsFile()) {
+    if (!writePendingCards()) return false;
+    sessions.notice = "Cards are saved in NVS. The LittleFS card copy will be refreshed when available.";
+    return true;
   }
 
-  // 2. Dual-Layer Persistence: Also save to NVS flash partition
-  prefs.begin("rfid_att", false);
-  prefs.clear();
-  prefs.putInt("count", registeredCards.size());
-  for (size_t i = 0; i < registeredCards.size(); i++) {
-    String key = "c" + String(i);
-    String entry = sanitizeField(registeredCards[i].uid) + "\t" +
-                   sanitizeField(registeredCards[i].name) + "\t" +
-                   sanitizeField(registeredCards[i].studentId) + "\t" +
-                   sanitizeField(registeredCards[i].regDate);
-    prefs.putString(key.c_str(), entry);
+  if (pendingCardBackup) {
+    if (prefs.begin("rfid_att", false)) {
+      if (prefs.remove("pending")) pendingCardBackup = false;
+      prefs.end();
+    }
+    if (pendingCardBackup && !writePendingCards()) return false;
   }
-  prefs.end();
-  Serial.printf("[NVS] Synced %d registered cards to NVS flash.\n", (int)registeredCards.size());
+  // LittleFS is authoritative. Mark incomplete NVS mirrors so a partial registry cannot be restored.
+  bool ok = prefs.begin("rfid_att", false);
+  if (ok) {
+    int oldCount = prefs.getInt("count", 0);
+    ok = prefs.putBool("valid", false) > 0;
+    for (size_t i = 0; ok && i < registeredCards.size(); ++i)
+      ok = prefs.putString(("c" + String(i)).c_str(), cardLine(registeredCards[i])) > 0;
+    if (ok) {
+      for (int i = registeredCards.size(); i < oldCount; ++i) prefs.remove(("c" + String(i)).c_str());
+      ok = prefs.putInt("count", registeredCards.size()) && prefs.putBool("valid", true);
+    }
+    if (ok && pendingCardBackup && prefs.remove("pending")) pendingCardBackup = false;
+    prefs.end();
+  }
+  if (!ok) sessions.notice = "Cards saved to LittleFS. NVS card backup is unavailable.";
+  return true;
 }
 
 const RegisteredCard* findRegisteredCard(const String& uid) {
@@ -1368,7 +1270,7 @@ void loadSystemSettings() {
   showLcdWifiGuide = prefs.getBool("lcd_wifi", true);
   cardDebounceMs = prefs.getULong("debounce", 1500UL);
   lcdActiveBrightness = prefs.getUChar("lcd_bright", 255);
-  if (lcdActiveBrightness < 10) lcdActiveBrightness = 255;
+  
   lcdDimDurationMs = prefs.getULong("lcd_dim_ms", 10000UL);
   rgbActiveBrightness = prefs.getUChar("rgb_bright", 168);
   if (rgbActiveBrightness > RGB_PWM_MAX_LIMIT) rgbActiveBrightness = RGB_PWM_MAX_LIMIT;
@@ -1424,7 +1326,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>RFID Attendance Console</title>
 <style>
 :root{--md-sys-color-primary:#0b57d0;--md-sys-color-on-primary:#ffffff;--md-sys-color-primary-container:#d3e3fd;--md-sys-color-on-primary-container:#041e49;--md-sys-color-secondary-container:#dbe2f9;--md-sys-color-on-secondary-container:#131c2b;--md-sys-color-surface:#f8fafd;--md-sys-color-surface-container-low:#f0f4f9;--md-sys-color-surface-container:#ffffff;--md-sys-color-surface-container-high:#eaeef4;--md-sys-color-surface-container-highest:#e0e2ec;--md-sys-color-surface-variant:#e1e2ec;--md-sys-color-on-surface:#1f1f1f;--md-sys-color-on-surface-variant:#444746;--md-sys-color-outline:#747775;--md-sys-color-outline-variant:#e0e2ec;--md-sys-color-success:#137333;--md-sys-color-success-container:#c4eed0;--md-sys-color-on-success-container:#072711;--md-sys-color-error:#ba1a1a;--md-sys-color-error-container:#ffdad6;--md-sys-color-on-error-container:#410002;--md-sys-color-warning:#b06000;--md-sys-color-warning-container:#ffdf9e;--md-sys-color-on-warning-container:#261600;--md-elevation-1:0 1px 3px 1px rgba(0,0,0,0.06),0 1px 2px 0 rgba(0,0,0,0.08);--md-elevation-2:0 2px 6px 2px rgba(0,0,0,0.06),0 1px 2px 0 rgba(0,0,0,0.08);--md-elevation-dialog:0 14px 36px 4px rgba(0,0,0,0.2);--md-shape-corner-small:8px;--md-shape-corner-medium:12px;--md-shape-corner-large:18px;--md-shape-corner-full:9999px;--md-shape-dialog:24px;color-scheme:light;}
@@ -1460,8 +1362,8 @@ input[type="datetime-local"]{color-scheme:light dark;}
 .text-field label{display:block;font-size:0.8125rem;font-weight:500;color:var(--md-sys-color-on-surface-variant);margin-bottom:6px;}
 .text-field input{width:100%;padding:12px 14px;background:var(--md-sys-color-surface-container);border:1px solid var(--md-sys-color-outline-variant);border-radius:var(--md-shape-corner-small);color:var(--md-sys-color-on-surface);font-size:0.95rem;outline:none;}
 .text-field input:focus{border-color:var(--md-sys-color-primary);}
-.entrance-viewport{width:100%;height:100%;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--md-sys-color-surface);}
-.entrance-card{background:var(--md-sys-color-surface-container);border:1px solid var(--md-sys-color-outline-variant);border-radius:var(--md-shape-dialog);max-width:440px;width:100%;padding:28px 24px;box-shadow:var(--md-elevation-dialog);text-align:center;}
+.entrance-viewport{width:100%;height:100%;height:100dvh;display:flex;padding:16px;overflow:auto;background:var(--md-sys-color-surface);}
+.entrance-card{background:var(--md-sys-color-surface-container);border:1px solid var(--md-sys-color-outline-variant);border-radius:var(--md-shape-dialog);max-width:460px;width:100%;margin:auto;padding:clamp(16px,4vw,28px);box-shadow:var(--md-elevation-dialog);text-align:center;}
 .entrance-step{display:none;}
 .entrance-step.active{display:block;}
 .entrance-logo-circle{width:56px;height:56px;border-radius:16px;background:var(--md-sys-color-primary);color:var(--md-sys-color-on-primary);display:inline-flex;align-items:center;justify-content:center;margin-bottom:14px;box-shadow:var(--md-elevation-1);}
@@ -1473,61 +1375,143 @@ input[type="datetime-local"]{color-scheme:light dark;}
 .direction-card.selected{border-color:var(--md-sys-color-primary);background:var(--md-sys-color-primary-container);color:var(--md-sys-color-on-primary-container);}
 .direction-card-title{font-size:0.95rem;font-weight:700;}
 .direction-card-desc{font-size:0.72rem;opacity:0.85;}
-.console-viewport{width:100%;height:100%;display:none;flex-direction:column;}
-.console-app-bar{height:52px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;padding:0 12px;background:var(--md-sys-color-surface-container);border-bottom:1px solid var(--md-sys-color-outline-variant);gap:8px;z-index:10;}
-.console-session-badge{display:flex;align-items:center;gap:8px;font-size:0.85rem;font-weight:600;min-width:0;}
-.pulse-indicator{width:9px;height:9px;border-radius:50%;background:var(--md-sys-color-success);box-shadow:0 0 0 3px rgba(52,211,153,0.25);flex-shrink:0;}
-.console-actions{display:flex;align-items:center;gap:6px;flex-shrink:0;}
-.btn-lifecycle-text-full{display:inline;}
-.btn-lifecycle-text-short{display:none;}
-.hide-mobile{display:inline;}
-.console-workspace{flex:1;display:flex;overflow:hidden;}
-@media (min-width:768px){.console-workspace{flex-direction:row;}
-.rfid-panel{flex:6;height:100%;padding:16px;border-right:1px solid var(--md-sys-color-outline-variant);background:var(--md-sys-color-surface);display:flex;flex-direction:column;overflow:hidden;}
-.log-panel{flex:4;height:100%;display:flex;flex-direction:column;padding:14px 16px;background:var(--md-sys-color-surface-container-low);overflow:hidden;}
+/* Keep the controls above a flexible workspace. Only the roster scrolls on desktop. */
+.console-viewport {
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
+  display: none;
+  flex-direction: column;
 }
-@media (max-width:767px){.console-app-bar{height:48px;padding:0 10px;gap:6px;display:flex;align-items:center;justify-content:space-between;overflow:hidden;}
-.console-session-badge{gap:6px;flex:0 1 auto;min-width:0;overflow:hidden;display:flex;align-items:center;}
-#activeTitleLabel{max-width:100px !important;font-size:0.82rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-#activeModeChip{display:none !important;}
-.console-actions{gap:5px;flex:0 0 auto;margin-left:auto;display:flex;align-items:center;}
-#headerClock{display:none !important;}
-.btn-lifecycle-text-full{display:none !important;}
-.btn-lifecycle-text-short{display:inline !important;}
-.hide-mobile{display:none !important;}
-.btn-history-header{padding:5px 8px !important;}
-.icon-btn{width:32px !important;height:32px !important;padding:4px !important;flex-shrink:0;}
-.console-workspace{flex-direction:column;}
-.rfid-panel{flex:1;min-height:0;max-height:48%;padding:8px;border-bottom:2px solid var(--md-sys-color-outline-variant);background:var(--md-sys-color-surface);display:flex;flex-direction:column;overflow:hidden;}
-.log-panel{flex:1;min-height:0;max-height:52%;display:flex;flex-direction:column;padding:8px;background:var(--md-sys-color-surface-container-low);overflow:hidden;}
-.rfid-panel-fullcard{padding:8px !important;}
-.rfid-mode-segment-bar{top:8px !important;}
-.rfid-segment-btn{padding:6px 16px !important;font-size:0.82rem !important;}
-.rfid-idle-container{padding-top:36px !important;}
-.tap-sensor-graphic{width:72px !important;height:72px !important;margin-bottom:6px !important;}
-.sensor-icon-center{width:46px !important;height:46px !important;}
-.sensor-icon-center svg{width:24px !important;height:24px !important;}
-.idle-mode-pill{padding:2px 8px !important;font-size:0.68rem !important;margin-bottom:4px !important;}
-.idle-headline{font-size:1.15rem !important;margin-bottom:2px !important;}
-.idle-subline{font-size:0.75rem !important;}
-.result-attendee-name{font-size:1.35rem !important;}
-.result-sub-message{font-size:0.82rem !important;}
-.result-timeout-bar{margin-top:10px !important;width:140px !important;}
-.log-header{margin-bottom:6px !important;}
-.log-title{font-size:0.88rem !important;}
-.search-box{margin-bottom:6px !important;}
-.search-box input{padding:6px 10px 6px 28px !important;font-size:0.78rem !important;}
-table.console-table th,table.console-table td{padding:6px 8px !important;font-size:0.75rem !important;}
+.console-app-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  padding: 8px clamp(12px, 2.5vw, 32px);
+  gap: 12px;
+  background: var(--md-sys-color-surface-container);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+.console-session-badge { display: flex; align-items: center; gap: 8px; font-weight: 650; min-width: 0; }
+#activeTitleLabel { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#activeModeChip { flex-shrink: 0; }
+.pulse-indicator { width: 8px; height: 8px; border-radius: 50%; background: var(--md-sys-color-success); flex-shrink: 0; }
+.console-actions { display: flex; align-items: center; gap: 6px; }
+.btn-lifecycle-text-short { display: none; }
+.device-clock {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 6px 12px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-low);
+  cursor: pointer;
+}
+.device-date { color: var(--md-sys-color-on-surface-variant); font-size: 0.78rem; white-space: nowrap; }
+.device-time { color: var(--md-sys-color-primary); font-size: 0.92rem; font-weight: 750; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.entrance-clock { margin: 0 auto 14px; display: flex; width: fit-content; }
+#recoverSession { max-width: 100%; white-space: normal; margin-bottom: 12px; }
+#entranceStorageMessage, #consoleStorageMessage {
+  background: var(--md-sys-color-warning-container);
+  color: var(--md-sys-color-on-warning-container);
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
+#entranceStorageMessage { margin-bottom: 12px; }
+#consoleStorageMessage { margin: 8px 12px 0; }
+.console-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  gap: clamp(12px, 2vw, 24px);
+  padding: clamp(12px, 2vw, 24px);
+  padding-bottom: max(clamp(12px, 2vw, 24px), env(safe-area-inset-bottom));
+  flex: 1;
+  min-height: 0;
+}
+.rfid-panel, .log-panel { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.log-panel {
+  padding: clamp(10px, 1.4vw, 18px);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
+}
+:where(button, a, input, textarea, select):focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+@media (max-width: 840px) {
+  .console-app-bar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "session clock" "actions actions";
+    gap: 6px 8px;
+    padding: 6px 10px;
+    padding-top: max(6px, env(safe-area-inset-top));
+  }
+  .console-session-badge { grid-area: session; gap: 6px; font-size: 0.9rem; }
+  #activeModeChip { display: none; }
+  .console-clock { grid-area: clock; flex-direction: column; gap: 0; padding-inline: 8px; }
+  .console-actions {
+    grid-area: actions;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 44px 44px;
+  }
+  .console-actions :is(.btn, .icon-btn), .log-actions .log-btn {
+    min-height: 44px;
+  }
+  .console-actions .icon-btn, .log-actions .log-btn { min-width: 44px; }
+  .console-actions .btn { padding-inline: 8px; }
+  .btn-lifecycle-text-full { display: none; }
+  .btn-lifecycle-text-short { display: inline; }
+  .console-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    align-content: start;
+    overflow-y: auto;
+    padding: 10px;
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+    gap: 10px;
+  }
+  .rfid-panel { min-height: 218px; }
+  .rfid-panel-fullcard { flex: 1; padding: 10px !important; }
+  .rfid-segment-btn { min-height: 44px; padding: 6px 14px !important; font-size: 0.85rem !important; }
+  .tap-sensor-graphic { width: 60px !important; height: 60px !important; margin-bottom: 6px !important; }
+  .sensor-icon-center { width: 44px !important; height: 44px !important; }
+  .sensor-icon-center svg { width: 24px !important; height: 24px !important; }
+  .idle-mode-pill { padding: 2px 8px !important; font-size: 0.72rem !important; margin-bottom: 4px !important; }
+  .idle-headline { font-size: 1.2rem !important; margin-bottom: 4px !important; }
+  .idle-subline { font-size: 0.82rem !important; }
+  .result-badge { margin-bottom: 6px !important; }
+  .result-attendee-name { font-size: 1.45rem !important; }
+  .result-sub-message { font-size: 0.9rem !important; }
+  .result-timeout-bar { margin-top: 10px !important; width: 140px !important; }
+  .log-panel { min-height: 245px; }
+  .search-box input, .text-field input, .form-input { font-size: 16px; }
+}
+@media (max-width: 480px) {
+  #attendanceTable { table-layout: fixed; }
+  #attendanceTable th:first-child, #attendanceTable td:first-child:not([colspan]) { display: none; }
+  #attendanceTable th:nth-child(3), #attendanceTable th:nth-child(4) { width: 63px; }
+  #attendanceTable th:nth-child(5) { width: 57px; }
+  #attendanceTable th, #attendanceTable td { padding: 8px 4px; }
+  .session-card-footer { flex-wrap: wrap; }
+  .session-card-time { flex-basis: 100% !important; }
+  .session-card-btn-group { flex-wrap: wrap; }
+  .session-card-btn-group :is(.card-btn, .card-btn-delete) { min-height: 44px; }
 }
 .rfid-panel-fullcard{width:100%;height:100%;border-radius:var(--md-shape-corner-large);border:2px solid var(--md-sys-color-outline-variant);box-shadow:var(--md-elevation-1);position:relative;overflow:hidden;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;transition:all 0.3s cubic-bezier(0.2,0,0,1);}
-.rfid-mode-segment-bar{position:absolute;top:16px;left:0;right:0;display:flex;justify-content:center;align-items:center;z-index:15;}
+.rfid-mode-segment-bar{display:flex;justify-content:center;align-items:center;flex-shrink:0;margin-bottom:12px;}
 .rfid-segmented-control{display:inline-flex;align-items:center;background:var(--md-sys-color-surface-container-highest);border:1px solid var(--md-sys-color-outline-variant);border-radius:9999px;padding:4px;gap:4px;box-shadow:var(--md-elevation-1);}
 .rfid-segment-btn{display:inline-flex;align-items:center;gap:8px;padding:8px 24px;border-radius:9999px;border:none;background:transparent;color:var(--md-sys-color-on-surface-variant);font-family:inherit;font-size:0.92rem;font-weight:600;cursor:pointer;transition:all 0.25s cubic-bezier(0.2,0,0,1);user-select:none;}
 .rfid-segment-btn svg{width:18px;height:18px;fill:currentColor;}
 .rfid-segment-btn:hover{background:var(--md-sys-color-surface-container-high);color:var(--md-sys-color-on-surface);}
 .rfid-segment-btn.active-in{background:var(--md-sys-color-primary) !important;color:var(--md-sys-color-on-primary) !important;box-shadow:0 3px 8px rgba(11,87,208,0.35);font-weight:700;}
 .rfid-segment-btn.active-out{background:#ea580c !important;color:#ffffff !important;box-shadow:0 3px 8px rgba(234,88,12,0.35);font-weight:700;}
-.rfid-idle-container{width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding-top:52px;}
+.rfid-idle-container{width:100%;flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;}
 .tap-sensor-graphic{position:relative;width:130px;height:130px;display:flex;align-items:center;justify-content:center;margin-bottom:20px;}
 .pulse-ring{position:absolute;inset:0;border-radius:50%;border:2px solid var(--md-sys-color-primary);opacity:0;animation:tapRadarPulse 2.4s infinite cubic-bezier(0.2,0.8,0.4,1);}
 .ring-1{animation-delay:0s;}
@@ -1544,7 +1528,7 @@ table.console-table th,table.console-table td{padding:6px 8px !important;font-si
 .idle-mode-pill{padding:6px 16px;border-radius:var(--md-shape-corner-full);font-size:0.8125rem;font-weight:700;letter-spacing:0.5px;text-transform:uppercase;margin-bottom:12px;background:var(--md-sys-color-surface-container-high);color:var(--md-sys-color-on-surface-variant);border:1px solid var(--md-sys-color-outline-variant);}
 .idle-headline{font-size:clamp(1.8rem,3.2vw,2.7rem);font-weight:800;letter-spacing:-0.5px;margin-bottom:8px;color:var(--md-sys-color-on-surface);line-height:1.2;}
 .idle-subline{font-size:1.05rem;color:var(--md-sys-color-on-surface-variant);font-weight:500;max-width:420px;}
-.rfid-result-container{width:100%;height:100%;display:none;flex-direction:column;align-items:center;justify-content:center;animation:resultPopIn 0.28s cubic-bezier(0.175,0.885,0.32,1.275);}
+.rfid-result-container{width:100%;flex:1;display:none;flex-direction:column;align-items:center;justify-content:center;animation:resultPopIn 0.28s cubic-bezier(0.175,0.885,0.32,1.275);}
 @keyframes resultPopIn{0%{transform:scale(0.96);opacity:0;}
 100%{transform:scale(1);opacity:1;}
 }
@@ -1567,8 +1551,8 @@ to{width:0%;}
 .result-sub-message{font-size:0.82rem;}
 }
 .log-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;gap:6px;flex-wrap:nowrap;}
-.log-title-area{display:flex;align-items:center;gap:6px;min-width:0;flex:1;overflow:hidden;}
-.log-title{font-size:0.92rem;font-weight:700;white-space:nowrap;}
+.log-title-area{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0;flex:1;overflow:hidden;}
+.log-title{font-size:1rem;font-weight:700;line-height:1.18;}
 .log-summary-chip{font-size:0.73rem;color:var(--md-sys-color-on-surface-variant);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .log-actions{display:flex;align-items:center;gap:4px;flex-shrink:0;flex-wrap:nowrap;}
 .log-btn{padding:5px 8px;height:30px;display:inline-flex;align-items:center;justify-content:center;gap:4px;font-size:0.75rem;font-weight:600;white-space:nowrap;border-radius:8px;}
@@ -1582,10 +1566,11 @@ to{width:0%;}
 .search-box{position:relative;margin-bottom:8px;}
 .search-box input{width:100%;padding:8px 12px 8px 32px;background:var(--md-sys-color-surface-container);border:1px solid var(--md-sys-color-outline-variant);border-radius:var(--md-shape-corner-full);color:var(--md-sys-color-on-surface);font-size:0.8125rem;outline:none;}
 .search-box .icon-sm{position:absolute;left:10px;top:50%;transform:translateY(-50%);color:var(--md-sys-color-on-surface-variant);fill:currentColor;}
-.table-wrapper{flex:1;overflow-y:auto;overflow-x:auto;border:1px solid var(--md-sys-color-outline-variant);border-radius:var(--md-shape-corner-medium);background:var(--md-sys-color-surface-container);-webkit-overflow-scrolling:touch;}
+.table-wrapper{flex:1;min-height:0;overscroll-behavior:contain;overflow-y:auto;overflow-x:auto;border:1px solid var(--md-sys-color-outline-variant);border-radius:var(--md-shape-corner-medium);background:var(--md-sys-color-surface-container);-webkit-overflow-scrolling:touch;}
 table.console-table{width:100%;border-collapse:collapse;text-align:left;font-size:0.8125rem;color:var(--md-sys-color-on-surface);}
 table.console-table th{position:sticky;top:0;background:var(--md-sys-color-surface-container-high);padding:8px 10px;color:var(--md-sys-color-on-surface-variant);font-weight:600;font-size:0.72rem;letter-spacing:0.2px;text-transform:uppercase;border-bottom:1px solid var(--md-sys-color-outline-variant);white-space:nowrap;z-index:2;vertical-align:middle;}
 table.console-table td{padding:8px 10px;border-bottom:1px solid var(--md-sys-color-outline-variant);white-space:nowrap;color:var(--md-sys-color-on-surface);vertical-align:middle;}
+#attendanceTable td.attendance-name { white-space: normal; overflow-wrap: anywhere; }
 table.console-table tr:hover td{background:var(--md-sys-color-surface-container-high);}
 table.console-table tr:last-child td{border-bottom:none;}
 .badge{display:inline-flex;align-items:center;padding:2px 6px;border-radius:var(--md-shape-corner-small);font-size:0.68rem;font-weight:600;}
@@ -1594,7 +1579,7 @@ table.console-table tr:last-child td{border-bottom:none;}
 [data-theme="dark"] .badge-out{background:#3b174a;color:#e9bbfd;}
 .badge-done{background:var(--md-sys-color-success-container);color:var(--md-sys-color-on-success-container);}
 .mono-txt{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;}
-.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,0.6);display:none;align-items:center;justify-content:center;z-index:1000;padding:12px;overscroll-behavior:none !important;overscroll-behavior-y:none !important;touch-action:none;}
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,0.6);display:none;align-items:center;justify-content:center;z-index:1000;padding:12px;overscroll-behavior:none !important;overscroll-behavior-y:none !important;}
 .modal-overlay.active{display:flex;}
 .m3-dialog{background:var(--md-sys-color-surface-container);border-radius:var(--md-shape-dialog);max-width:460px;width:100%;max-height:88vh;overflow-y:auto;padding:20px;box-shadow:var(--md-elevation-dialog);overscroll-behavior-y:contain !important;touch-action:pan-y !important;-webkit-overflow-scrolling:touch !important;}
 body.modal-open{position:fixed !important;inset:0 !important;width:100% !important;height:100% !important;overflow:hidden !important;overscroll-behavior:none !important;overscroll-behavior-y:none !important;touch-action:pan-y !important;}
@@ -1694,6 +1679,15 @@ body.modal-open{position:fixed !important;inset:0 !important;width:100% !importa
 .switch-slider:before{position:absolute;content:"";height:22px;width:22px;left:3px;top:2.5px;background-color:#ffffff;border-radius:50%;box-shadow:0 2px 4px rgba(0,0,0,0.25);transition:transform 0.25s cubic-bezier(0.4,0,0.2,1);}
 .switch input:checked + .switch-slider{background-color:var(--md-sys-color-primary);border-color:var(--md-sys-color-primary);}
 .switch input:checked + .switch-slider:before{transform:translateX(20px);background-color:#ffffff;}
+@media (min-width: 841px) and (max-height: 500px) {
+  .console-workspace { overflow-y: auto; align-items: start; }
+  .rfid-panel { min-height: 340px; }
+  .log-panel { min-height: 320px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pulse-ring, .sensor-icon-center, .rfid-result-container { animation: none; }
+}
+[hidden] { display: none !important; }
 </style>
 </head>
 <body>
@@ -1706,6 +1700,12 @@ body.modal-open{position:fixed !important;inset:0 !important;width:100% !importa
     </div>
 
     
+    <button type="button" class="device-clock entrance-clock" onclick="openTimeModal()" aria-label="Set date and time">
+      <span id="entranceDate" class="device-date">—</span>
+      <span id="entranceClock" class="device-time">—</span>
+    </button>
+    <p id="entranceStorageMessage" role="status" hidden></p>
+    <button type="button" id="recoverSession" class="btn btn-primary" onclick="continueInterruptedSession()" hidden>Continue interrupted session</button>
     <div id="entranceStep1" class="entrance-step active">
       <h2 class="entrance-title">RFID Attendance</h2>
       <p class="entrance-sub">Enter session title &amp; optional grace period</p>
@@ -1726,7 +1726,7 @@ body.modal-open{position:fixed !important;inset:0 !important;width:100% !importa
         </div>
       </div>
 
-      <button class="btn btn-primary" style="width: 100%; margin-top: 12px;" onclick="goToEntranceStep(2)">
+      <button class="btn btn-primary" style="width: 100%; margin-top: 12px;" id="newSessionNext" onclick="goToEntranceStep(2)">
         Next
       </button>
 
@@ -1770,7 +1770,7 @@ body.modal-open{position:fixed !important;inset:0 !important;width:100% !importa
         </div>
       </div>
 
-      <button class="btn btn-primary" style="width: 100%;" onclick="startSession()">
+      <button class="btn btn-primary" style="width: 100%;" id="startSessionButton" onclick="startSession()">
         <svg class="icon" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
         Start Attendance Session
       </button>
@@ -1784,12 +1784,15 @@ body.modal-open{position:fixed !important;inset:0 !important;width:100% !importa
   <header class="console-app-bar">
     <div class="console-session-badge">
       <div class="pulse-indicator"></div>
-      <span id="activeTitleLabel" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px;">Session</span>
+      <span id="activeTitleLabel">Session</span>
       <span id="activeModeChip" class="badge badge-in">Entrance</span>
     </div>
 
+    <button type="button" class="device-clock console-clock" onclick="openTimeModal()" aria-label="Set date and time">
+      <span id="headerDate" class="device-date">—</span>
+      <span id="headerClock" class="device-time">—</span>
+    </button>
     <div class="console-actions">
-      <div class="mono-txt" id="headerClock" style="font-size: 0.8rem; padding: 4px 6px; cursor: pointer;" onclick="openTimeModal()" title="Click to sync clock">--:--:--</div>
       
       <button id="btnSessionLifecycle" class="btn btn-tonal btn-sm" onclick="handleCombinedSessionAction()" title="Save Session to History">
         <svg id="lifecycleBtnIcon" class="icon-sm" viewBox="0 0 24 24"><path d="M17 3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V7l-4-4zm2 16H5V5h11.17L19 7.83V19zm-7-7c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3zM6 6h9v4H6z"/></svg>
@@ -1813,6 +1816,7 @@ body.modal-open{position:fixed !important;inset:0 !important;width:100% !importa
   </header>
 
   
+  <p id="consoleStorageMessage" role="status" hidden></p>
   <div class="console-workspace">
 
     
@@ -1868,13 +1872,9 @@ body.modal-open{position:fixed !important;inset:0 !important;width:100% !importa
       <div class="log-header">
         <div class="log-title-area">
           <span class="log-title">Attendance Log</span>
-          <span class="log-summary-chip">&bull; <span id="statSummaryText">0 logged</span></span>
+          <span class="log-summary-chip" id="statSummaryText">0 logged</span>
         </div>
         <div class="log-actions">
-          <button class="btn btn-tonal btn-sm log-btn" onclick="openHistoryModal()" title="Session History">
-            <svg class="icon-sm" viewBox="0 0 24 24"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg>
-            <span class="log-btn-text">History</span>
-          </button>
           <button id="copyTableBtn" class="btn btn-tonal btn-sm log-btn" onclick="copySessionTable()" title="Copy table for Google Sheets / Excel">
             <svg class="icon-sm" viewBox="0 0 24 24"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg>
             <span class="log-btn-text">Copy</span>
@@ -1892,7 +1892,7 @@ body.modal-open{position:fixed !important;inset:0 !important;width:100% !importa
 
       <div class="search-box">
         <svg class="icon-sm" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-        <input type="text" id="attendanceSearch" placeholder="Search attendee name or UID..." oninput="filterAttendanceTable()">
+        <input type="text" id="attendanceSearch" aria-label="Search attendees" placeholder="Search attendee name or UID..." oninput="filterAttendanceTable()">
       </div>
 
       <div class="table-wrapper">
@@ -2574,7 +2574,7 @@ Maria C. Santos, 2024-002, EF:56:78:90"></textarea>
             <div style="margin-bottom: 16px;">
               <button class="btn btn-primary btn-sm" onclick="syncBrowserTime()">
                 <svg class="icon-sm" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/></svg>
-                Sync with Phone Clock
+                Sync with this device
               </button>
             </div>
 
@@ -2777,6 +2777,7 @@ Maria C. Santos, 2024-002, EF:56:78:90"></textarea>
 
 <div id="timeModal" class="modal-overlay" onclick="handleOverlayClick(event, 'timeModal')">
   <div class="m3-dialog">
+    <p id="timeModalClock" class="device-time" style="margin-bottom: 10px;">—</p>
     <div class="m3-dialog-header">
       <div class="m3-dialog-title">System Clock</div>
       <button class="icon-btn" onclick="closeTimeModal()">
@@ -2791,7 +2792,7 @@ Maria C. Santos, 2024-002, EF:56:78:90"></textarea>
 
     <div class="text-field">
       <label>Manual Date &amp; Time:</label>
-      <input type="datetime-local" id="modalDateTimeInput">
+      <input type="datetime-local" id="modalDateTimeInput" aria-label="Set date and time">
     </div>
 
     <div style="display: flex; justify-content: flex-end; gap: 8px;">
@@ -3038,9 +3039,8 @@ window.startSession = async function() {
     const res = await fetch('/api/session/start', { method: 'POST', body: formData });
     const data = await res.json();
     if (data.success) {
-      window.setSessionSavedState(false);
-      window.pollStatus();
-      window.loadAttendanceLog();
+      activeSessionId = data.id;
+      await window.pollStatus();
     } else {
       alert('Notice: ' + data.message);
     }
@@ -3052,8 +3052,9 @@ window.startSession = async function() {
 window.stopSession = async function() {
   if (!confirm('End the current attendance session?')) return;
   try {
-    const res = await fetch('/api/session/stop', { method: 'POST' });
+    const res = await fetch('/api/session/stop', { method: 'POST', body: new URLSearchParams({session_id: activeSessionId}) });
     const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.message || 'Could not end session.');
     if (scanDisplayTimeout) {
       clearTimeout(scanDisplayTimeout);
       scanDisplayTimeout = null;
@@ -3069,32 +3070,14 @@ window.stopSession = async function() {
 
 window.setSessionMode = async function(targetMode) {
   try {
-    const isExit = (targetMode === 'Exit');
-    const rfidModeEntrance = document.getElementById('rfidModeEntrance');
-    const rfidModeExit = document.getElementById('rfidModeExit');
-    if (rfidModeEntrance && rfidModeExit) {
-      rfidModeEntrance.classList.toggle('active-in', !isExit);
-      rfidModeExit.classList.toggle('active-out', isExit);
-    }
-    const idleModePill = document.getElementById('idleModePill');
-    if (idleModePill) {
-      idleModePill.innerText = `● ${targetMode.toUpperCase()} MODE (${isExit ? 'OUT' : 'IN'})`;
-    }
-    const modeChip = document.getElementById('activeModeChip');
-    if (modeChip) {
-      modeChip.innerText = targetMode;
-      modeChip.className = isExit ? 'badge badge-out' : 'badge badge-in';
-    }
+    const formData = new URLSearchParams({mode: targetMode, session_id: activeSessionId});
 
-    const formData = new URLSearchParams();
-    formData.append('mode', targetMode);
     const res = await fetch('/api/session/set_mode', { method: 'POST', body: formData });
     const data = await res.json();
-    if (data.success) {
-      window.pollStatus();
-    }
+    if (!res.ok || !data.success) throw new Error(data.message || 'Could not switch mode.');
+    await window.pollStatus();
   } catch(e) {
-    console.error('Mode switch error:', e);
+    alert('Mode switch failed: ' + e.message);
   }
 };
 
@@ -3107,8 +3090,9 @@ window.toggleSessionMode = async function() {
 window.clearAttendanceLog = async function() {
   if (!confirm('Reset current attendance log?\n\nThis will clear all recorded attendees from the active session.')) return;
   try {
-    const res = await fetch('/api/session/clear', { method: 'POST' });
+    const res = await fetch('/api/session/clear', { method: 'POST', body: new URLSearchParams({session_id: activeSessionId}) });
     const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.message || 'Could not clear roster.');
     allAttendeesData = [];
     const searchInput = document.getElementById('attendanceSearch');
     if (searchInput) searchInput.value = '';
@@ -3122,44 +3106,59 @@ window.clearAttendanceLog = async function() {
   }
 };
 
-window.formatTime12h = function(str) {
-  if (!str || str === '--' || str === 'Time Not Set' || str.includes('Not Set')) return '--';
-  str = String(str).trim();
-  
-  const hasAmPm = /am|pm/i.test(str);
-  if (hasAmPm) {
-    const parts = str.split(/\s+/);
-    if (parts.length >= 3 && parts[0].includes('-')) {
-      return parts.slice(1).join(' ');
-    }
-    return str;
-  }
-  
-  let timePart = str;
-  if (timePart.includes(' ')) {
-    timePart = timePart.split(' ')[1];
-  }
-  
-  const parts = timePart.split(':');
-  if (parts.length >= 2) {
-    let h = parseInt(parts[0], 10);
-    const m = parts[1];
-    const s = (parts[2] !== undefined && parts[2] !== '') ? parts[2] : null;
-    if (!isNaN(h)) {
-      const ampm = h >= 12 ? 'PM' : 'AM';
-      h = h % 12;
-      if (h === 0) h = 12;
-      const hStr = h < 10 ? '0' + h : '' + h;
-      return s !== null ? `${hStr}:${m}:${s} ${ampm}` : `${hStr}:${m} ${ampm}`;
-    }
-  }
-  return str;
+const displayMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const isoDatePrefix = /^(\d{4})-(\d{2})-(\d{2})(?=$|[T\s])/;
+const displayDatePrefix = /^([A-Za-z]{3})\s+(\d{1,2}),\s*(\d{4})(?=$|\s)/;
+
+function dateParts(value) {
+  const text = String(value || '').trim();
+  const iso = text.match(isoDatePrefix);
+  const display = iso ? null : text.match(displayDatePrefix);
+  if (!iso && !display) return null;
+  const year = Number(iso ? iso[1] : display[3]);
+  const month = iso ? Number(iso[2]) : displayMonths.findIndex(name => name.toLowerCase() === display[1].toLowerCase()) + 1;
+  const day = Number(iso ? iso[3] : display[2]);
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const monthDays = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (!year || day < 1 || day > (monthDays[month - 1] || 0)) return null;
+  const time = text.slice((iso || display)[0].length).replace(/^T/, '').trim();
+  return {date: displayMonths[month - 1] + ' ' + day + ', ' + year, time};
+}
+
+window.formatDate = function(value) {
+  return dateParts(value)?.date || (value === 'Undated' ? 'Undated' : '—');
 };
 
-window.formatClock = function(str) {
-  if (!str || str === 'Time Not Set' || str.includes('Not Set')) return '--:--:--';
-  return window.formatTime12h(str);
+window.formatTime12h = function(value) {
+  const raw = dateParts(value)?.time ?? String(value || '').trim();
+  const match = raw.match(/^(\d{1,2}):([0-5]\d)(?::[0-5]\d)?\s*(AM|PM)?$/i);
+  if (!match) return '—';
+  const hour = Number(match[1]);
+  const period = match[3]?.toUpperCase();
+  if (period ? hour < 1 || hour > 12 : hour > 23) return '—';
+  return String(hour % 12 || 12).padStart(2, '0') + ':' + match[2] + (period || (hour < 12 ? 'AM' : 'PM'));
 };
+
+window.formatClock = function(value) {
+  const {date, time} = dateParts(value) || {};
+  if (date && !time) return date;
+  const clock = window.formatTime12h(time || value);
+  return date && clock !== '—' ? date + ' · ' + clock : clock;
+};
+
+function showDeviceClock(value) {
+  const date = window.formatDate(value);
+  const time = window.formatTime12h(value);
+  for (const [id, content] of [
+    ['headerDate', date], ['headerClock', time],
+    ['entranceDate', date], ['entranceClock', time],
+    ['notionClockDisplay', window.formatClock(value)],
+    ['timeModalClock', window.formatClock(value)]
+  ]) {
+    const element = document.getElementById(id);
+    if (element && element.textContent !== content) element.textContent = content;
+  }
+}
 
 window.sendTimeSync = async function(epochSec, tzOffsetMin) {
   const formData = new URLSearchParams();
@@ -3181,10 +3180,7 @@ window.autoSyncTime = async function() {
     const data = await window.sendTimeSync(epoch, tzOffset);
     if (data.success) {
       manualTimeSetByUser = true;
-      const clockHeader = document.getElementById('headerClock');
-      if (clockHeader) clockHeader.innerText = window.formatClock(data.time);
-      const notionClock = document.getElementById('notionClockDisplay');
-      if (notionClock) notionClock.innerText = window.formatClock(data.time);
+      showDeviceClock(data.time);
       console.log('[TIME] Auto-synced with browser time:', data.time);
     }
   } catch(e) {
@@ -3203,7 +3199,7 @@ window.syncBrowserTime = async function() {
     if (data.success) {
       manualTimeSetByUser = true;
       window.pollStatus();
-      alert('Clock synchronized: ' + data.time);
+      alert('Clock synchronized: ' + window.formatClock(data.time));
     } else {
       alert('Sync failed: ' + data.message);
     }
@@ -3280,7 +3276,7 @@ window.applyModalManualTime = async function() {
       manualTimeSetByUser = true;
       window.closeTimeModal();
       window.pollStatus();
-      alert('Clock set: ' + data.time);
+      alert('Clock set: ' + window.formatClock(data.time));
     } else {
       alert('Error: ' + data.message);
     }
@@ -3368,7 +3364,7 @@ window.renderHistoryList = function(sessions) {
         </div>
       </div>
       <div class="session-card-footer">
-        <span class="mono-txt session-card-time">${window.escapeHtml(s.date)} &bull; ${window.formatTime12h(s.save_time)}</span>
+        <span class="mono-txt session-card-time">${window.formatDate(s.date)} &bull; ${window.formatTime12h(s.save_time)}</span>
         <div class="session-card-btn-group">
           <button class="btn btn-primary btn-sm card-btn" onclick="resumeSessionFromList('${window.escapeHtml(s.id)}')" title="Continue Session">
             <svg class="icon-sm" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
@@ -3393,7 +3389,7 @@ window.renderHistoryList = function(sessions) {
       <td>${idx + 1}</td>
       <td><strong>${window.escapeHtml(s.title || 'Session')}</strong></td>
       <td>${modeBadge}</td>
-      <td class="mono-txt" style="font-size: 0.8125rem;">${window.escapeHtml(s.date)} ${window.formatTime12h(s.save_time)}</td>
+      <td class="mono-txt" style="font-size: 0.8125rem;">${window.formatDate(s.date)} ${window.formatTime12h(s.save_time)}</td>
       <td><span class="badge badge-done">${count} Attendees</span></td>
       <td style="text-align: center; white-space: nowrap;">
         <div style="display: inline-flex; gap: 6px; flex-wrap: nowrap; align-items: center; justify-content: center; white-space: nowrap;">
@@ -3418,7 +3414,7 @@ window.filterHistoryList = function() {
   if (!q) { window.renderHistoryList(allHistoryData); return; }
   const filtered = allHistoryData.filter(s => 
     (s.title && String(s.title).toLowerCase().includes(q)) || 
-    (s.date && String(s.date).toLowerCase().includes(q)) || 
+    (s.date && (String(s.date).toLowerCase().includes(q) || window.formatDate(s.date).toLowerCase().includes(q))) || 
     (s.type && String(s.type).toLowerCase().includes(q))
   );
   window.renderHistoryList(filtered);
@@ -3429,8 +3425,8 @@ window.viewSessionDetail = async function(id) {
     const searchEl = document.getElementById('historyDetailSearch');
     if (searchEl) searchEl.value = '';
     const res = await fetch('/api/history/session?id=' + encodeURIComponent(id));
-    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
+    if (!res.ok) throw new Error(data.message || 'Could not read the archive.');
     if (!data || !data.id) { alert('Session not found'); return; }
     currentDetailSession = data;
     currentDetailAttendees = data.records || [];
@@ -3440,7 +3436,7 @@ window.viewSessionDetail = async function(id) {
     const dlgTitle = document.getElementById('notionPaneTitle');
     if (dlgTitle) dlgTitle.innerText = data.title;
     document.getElementById('historyDetailTitle').innerText = data.title;
-    document.getElementById('historyDetailMeta').innerText = `Date: ${data.date} • Saved: ${window.formatTime12h(data.save_time)} • Mode: ${data.type}`;
+    document.getElementById('historyDetailMeta').innerText = `Date: ${window.formatDate(data.date)} • Saved: ${window.formatTime12h(data.save_time)} • Mode: ${data.type}`;
     document.getElementById('historyDetailCountBadge').innerText = `${currentDetailAttendees.length} Attendees`;
     document.getElementById('historyExportCsvBtn').href = `/api/history/export.csv?id=${encodeURIComponent(id)}`;
     const safeDetailTitle = (data.title || 'session').trim().replace(/[/\\:*?"<>|\s,;]+/g, '_').replace(/^_+|_+$/g, '') || 'session';
@@ -3588,16 +3584,8 @@ window.resumeSessionFromList = async function(id) {
     return;
   }
   try {
-    // If resuming from detail view or cached attendees, pass as backup payload
-    let backupAttendees = [];
-    if (currentDetailSession && (currentDetailSession.id === id || currentDetailSession.title === title) && Array.isArray(currentDetailAttendees) && currentDetailAttendees.length > 0) {
-      backupAttendees = currentDetailAttendees;
-    }
-    const res = await fetch('/api/history/resume?id=' + encodeURIComponent(id), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ records: backupAttendees })
-    });
+    const res = await fetch('/api/history/resume?id=' + encodeURIComponent(id), { method: 'POST' });
+
     const data = await res.json();
     if (!data.success) {
       alert('Error continuing session: ' + (data.message || 'Unknown error'));
@@ -3608,53 +3596,7 @@ window.resumeSessionFromList = async function(id) {
     window.closeSettingsModal();
     window.closeHistoryModal();
 
-    // Populate active log immediately from restored response or backup
-    window.setSessionSavedState(false);
-    if (data.records && Array.isArray(data.records) && data.records.length > 0) {
-      allAttendeesData = data.records;
-    } else if (backupAttendees.length > 0) {
-      allAttendeesData = backupAttendees;
-    }
-    window.renderAttendanceTable(allAttendeesData);
-    window.updateAttendanceStats(allAttendeesData);
 
-    // Update active session title & mode chips immediately
-    if (data.title) {
-      const titleEl = document.getElementById('activeTitleLabel');
-      if (titleEl) {
-        titleEl.innerText = data.title;
-        titleEl.title = data.title;
-      }
-      const liveCsvBtn = document.getElementById('btnExportLiveCsv');
-      if (liveCsvBtn) {
-        const safeLiveTitle = (data.title || 'attendance').trim().replace(/[/\\:*?"<>|\s,;]+/g, '_').replace(/^_+|_+$/g, '') || 'attendance';
-        liveCsvBtn.setAttribute('download', safeLiveTitle + '.csv');
-      }
-    }
-    if (data.type) {
-      const modeChip = document.getElementById('activeModeChip');
-      if (modeChip) {
-        modeChip.innerText = data.type;
-        modeChip.className = (data.type === 'Exit') ? 'badge badge-out' : 'badge badge-in';
-      }
-      const isExit = (data.type === 'Exit');
-      const rfidModeEntrance = document.getElementById('rfidModeEntrance');
-      const rfidModeExit = document.getElementById('rfidModeExit');
-      if (rfidModeEntrance && rfidModeExit) {
-        rfidModeEntrance.classList.toggle('active-in', !isExit);
-        rfidModeExit.classList.toggle('active-out', isExit);
-      }
-      const idleModePill = document.getElementById('idleModePill');
-      if (idleModePill) {
-        idleModePill.innerText = `● ${data.type.toUpperCase()} MODE (${isExit ? 'OUT' : 'IN'})`;
-      }
-    }
-
-    // Switch to console view immediately
-    const entranceScreen = document.getElementById('entranceScreen');
-    const consoleScreen = document.getElementById('consoleScreen');
-    if (entranceScreen) entranceScreen.style.display = 'none';
-    if (consoleScreen) consoleScreen.style.display = 'flex';
 
     // Synchronize full state from backend
     await window.loadAttendanceLog();
@@ -3734,7 +3676,7 @@ window.deleteHistorySession = async function(id) {
   try {
     const res = await fetch('/api/history/delete?id=' + encodeURIComponent(id), { method: 'POST' });
     const data = await res.json();
-    if (data.success) window.loadSessionHistory();
+    if (data.success) { await window.loadSessionHistory(); return true; }
     else alert('Error: ' + data.message);
   } catch(e) {
     alert('Error: ' + e);
@@ -3743,8 +3685,7 @@ window.deleteHistorySession = async function(id) {
 
 window.deleteCurrentDetailSession = async function() {
   if (!currentDetailSession) return;
-  await window.deleteHistorySession(currentDetailSession.id);
-  window.backToHistoryList();
+  if (await window.deleteHistorySession(currentDetailSession.id)) window.backToHistoryList();
 };
 
 window.clearAllHistory = async function() {
@@ -3753,6 +3694,7 @@ window.clearAllHistory = async function() {
   try {
     const res = await fetch('/api/history/clear', { method: 'POST' });
     const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.message || 'Could not clear history.');
     window.loadSessionHistory();
   } catch(e) {
     alert('Error: ' + e);
@@ -3760,6 +3702,19 @@ window.clearAllHistory = async function() {
 };
 
 let isSessionSaved = false;
+let activeSessionId = '';
+let recoveryId = '';
+let loadedRevision = '';
+let rosterRequest = 0;
+
+window.continueInterruptedSession = async function() {
+  try {
+    const res = await fetch('/api/session/recover', {method: 'POST', body: new URLSearchParams({id: recoveryId})});
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.message || 'Could not continue session.');
+    await window.pollStatus();
+  } catch (e) { alert(e.message); }
+};
 
 window.setSessionSavedState = function(isSaved) {
   isSessionSaved = isSaved;
@@ -3783,21 +3738,13 @@ window.setSessionSavedState = function(isSaved) {
 
 window.saveActiveSession = async function() {
   try {
-    const res = await fetch('/api/session/save', { method: 'POST' });
-    if (!res.ok) {
-      const errTxt = await res.text();
-      throw new Error(`Server returned HTTP ${res.status}: ${errTxt}`);
-    }
+    const res = await fetch('/api/session/save', { method: 'POST', body: new URLSearchParams({session_id: activeSessionId}) });
     const data = await res.json();
-    if (data.success) {
-      alert(data.message || 'Session saved to history!');
-      window.setSessionSavedState(true);
-      window.loadSessionHistory();
-    } else {
-      if (confirm((data.message || 'Could not save session.') + '\n\nDo you want to end the session now anyway?')) {
-        await window.stopSession();
-      }
-    }
+    if (!res.ok || !data.success) throw new Error(data.message || 'Save failed.');
+    await window.pollStatus();
+    window.loadSessionHistory();
+    alert(data.message);
+
   } catch(e) {
     alert('Failed to save session: ' + (e.message || e));
   }
@@ -4149,7 +4096,7 @@ window.setCustomDeviceTime = async function() {
     if (res.success) {
       manualTimeSetByUser = true;
       window.pollStatus();
-      alert('Device time updated: ' + res.time);
+      alert('Device time updated: ' + window.formatClock(res.time));
     } else {
       alert('Error setting time: ' + res.message);
     }
@@ -4405,13 +4352,13 @@ window.startRegPolling = function() {
             '<div><b>Card in Use</b><br>Already registered to <b>' + window.escapeHtml(conflictOwner) + '</b>.<br>Please use another card.</div>' +
             '</div>';
         }
-      } else if (data.state === 'timeout') {
+      } else if (data.state === 'timeout' || data.state === 'storage_error') {
         clearInterval(regPollInterval);
         regPollInterval = null;
         isPollingReg = false;
         window.playAudioTone('alert');
         if (statusText) {
-          statusText.innerText = 'Timed out. No card detected.';
+          statusText.innerText = data.message || 'Timed out. No card detected.';
           statusText.style.color = 'var(--md-sys-color-error)';
         }
         if (iconWrap) {
@@ -4683,9 +4630,14 @@ let batchAttendees = [];
             window.processNextBatchAttendee();
           }, 1400);
 
-        } else if (data.state === 'timeout') {
+        } else if (data.state === 'timeout' || data.state === 'storage_error') {
           clearInterval(batchPollInterval);
           batchPollInterval = null;
+          if (data.state === 'storage_error') {
+            if (promptBox) promptBox.textContent = data.message;
+            isBatchRunning = false;
+            return;
+          }
           if (promptBox) promptBox.innerHTML = `? Registration timed out for <b>${window.escapeHtml(current.name)}</b>. Tap card or click Skip.`;
           setTimeout(() => {
             if (!isBatchRunning) return;
@@ -4939,14 +4891,15 @@ window.clearAllCards = async function() {
   }
 };
 
-window.loadAttendanceLog = async function() {
+window.loadAttendanceLog = async function(revision = null) {
+  const request = ++rosterRequest;
   try {
     const res = await fetch('/api/attendance');
     if (!res.ok) return;
     const data = await res.json();
-    if (Array.isArray(data)) {
-      allAttendeesData = data;
-    }
+    if (request !== rosterRequest || !Array.isArray(data)) return;
+    allAttendeesData = data;
+    if (revision !== null) loadedRevision = revision;
     const searchInput = document.getElementById('attendanceSearch');
     const q = searchInput ? searchInput.value.trim() : '';
     if (q) window.filterAttendanceTable();
@@ -4995,7 +4948,7 @@ window.renderAttendanceTable = function(records) {
 
     html += `<tr>
       <td>${records.length - idx}</td>
-      <td><strong>${window.escapeHtml(r.name)}</strong></td>
+      <td class="attendance-name"><strong>${window.escapeHtml(r.name)}</strong></td>
       <td class="mono-txt">${window.formatTime12h(r.time_in)}</td>
       <td class="mono-txt">${window.formatTime12h(r.time_out)}</td>
       <td>${statusBadge}</td>
@@ -5026,15 +4979,31 @@ window.pollStatus = async function() {
     const res = await fetch('/api/status?settings_open=' + (anyModalOpen ? '1' : '0'));
     const d = await res.json();
 
-    document.getElementById('headerClock').innerText = d.time_set ? window.formatClock(d.current_time) : '--:--:--';
+    showDeviceClock(d.time_set ? d.current_time : '');
 
     const entranceScreen = document.getElementById('entranceScreen');
     const consoleScreen = document.getElementById('consoleScreen');
 
+    activeSessionId = d.session_id || '';
+    recoveryId = d.recovery_available ? d.session_id : '';
+    const recover = document.getElementById('recoverSession');
+    recover.hidden = !recoveryId;
+    recover.disabled = !d.time_set;
+    if (recoveryId) recover.textContent = 'Continue interrupted session · ' + d.session_title + ' (' + d.attendance_count + ')';
+    for (const id of ['newSessionNext', 'startSessionButton']) {
+      document.getElementById(id).disabled = Boolean(recoveryId) || !d.storage_ready;
+    }
+    const storageMessage = [d.storage_error, d.storage_notice].filter(Boolean).join(' ');
+    for (const id of ['entranceStorageMessage', 'consoleStorageMessage']) {
+      const el = document.getElementById(id);
+      el.textContent = storageMessage;
+      el.hidden = !storageMessage;
+    }
     if (d.session_active) {
-      if (d.attendance_count !== undefined && d.attendance_count !== allAttendeesData.length) {
-        window.loadAttendanceLog();
-      }
+      if (isSessionSaved !== d.session_saved) window.setSessionSavedState(d.session_saved === true);
+      const revision = d.session_id + '/' + d.session_revision;
+      if (revision !== loadedRevision) await window.loadAttendanceLog(revision);
+
       entranceScreen.style.display = 'none';
       consoleScreen.style.display = 'flex';
       const titleEl = document.getElementById('activeTitleLabel');
@@ -5071,6 +5040,7 @@ window.pollStatus = async function() {
         idleModePill.innerText = `● ${d.session_type.toUpperCase()} MODE (${isExit ? 'OUT' : 'IN'})`;
       }
     } else {
+      loadedRevision = '';
       consoleScreen.style.display = 'none';
       entranceScreen.style.display = 'flex';
       window.setSessionSavedState(false);
@@ -5084,21 +5054,19 @@ window.pollStatus = async function() {
     if (cardsBadge && d.registered_count !== undefined) cardsBadge.innerText = d.registered_count;
     const histBadge = document.getElementById('notionHistoryBadge');
     if (histBadge && d.history_count !== undefined) histBadge.innerText = d.history_count;
-    const clkDisp = document.getElementById('notionClockDisplay');
-    if (clkDisp) clkDisp.innerText = d.time_set ? window.formatClock(d.current_time) : '--:--:--';
     const wifiClients = document.getElementById('notionWifiClients');
     if (wifiClients && d.wifi_clients !== undefined) wifiClients.innerText = `${d.wifi_clients} connected`;
     const heapText = document.getElementById('notionHeapText');
     if (heapText && d.free_heap) heapText.innerText = `${Math.round(d.free_heap / 1024)} KB free`;
 
     const fsUsed = (typeof d.fs_used === 'number') ? d.fs_used : 0;
-    const fsTotal = (typeof d.fs_total === 'number' && d.fs_total > 0) ? d.fs_total : 1966080;
+    const fsTotal = Number(d.fs_total) || 0;
     const fsFree = Math.max(0, fsTotal - fsUsed);
     const estRemainingCards = Math.max(0, Math.floor(fsFree / 96));
 
     const totalText = document.getElementById('notionFsTotalText');
     if (totalText) {
-      totalText.innerText = `${(fsTotal / (1024 * 1024)).toFixed(2)} MB LittleFS`;
+      totalText.innerText = fsTotal ? (fsTotal / (1024 * 1024)).toFixed(2) + ' MB LittleFS' : 'Storage unavailable';
     }
 
     const fsText = document.getElementById('notionFsUsedText');
@@ -5243,13 +5211,7 @@ window.pollStatus = async function() {
       const anyModalOpen = Boolean(isSettingsOpen || isTimeModal || isFirstBootOpen || isHistoryOpen);
       const isConsoleVisible = (consoleScreen && consoleScreen.style.display === 'flex');
 
-      // Unconditionally sync attendance log whenever ANY scan happens in active session!
-      if (d.session_active) {
-        window.loadAttendanceLog();
-      }
 
-      const isSingleRegActive = document.getElementById('notion-reg-single')?.classList.contains('active');
-      const inlineStatus = document.getElementById('regStatusCard');
 
       if (d.last_scan.type === 'Registration') {
         window.loadCardsDatabase();
@@ -5260,34 +5222,7 @@ window.pollStatus = async function() {
   } catch(e) {}
 };
 
-window.optimisticAddAttendee = function(scan, type) {
-  if (!scan || !scan.uid || scan.is_duplicate) return;
-  const existing = allAttendeesData.find(r => r.uid && r.uid.toLowerCase() === scan.uid.toLowerCase());
-  const scanTime = window.formatTime12h(scan.time);
-  if (existing) {
-    if (type === 'Exit') {
-      existing.time_out = scanTime;
-      existing.status = (existing.time_in && existing.time_in !== '--') ? 'Completed' : 'Checked Out';
-    } else {
-      existing.time_in = scanTime;
-      existing.status = (type === 'Late') ? 'Late' : 'Checked In';
-    }
-  } else {
-    allAttendeesData.push({
-      index: allAttendeesData.length + 1,
-      name: scan.name,
-      student_id: '',
-      uid: scan.uid,
-      time_in: (type === 'Exit') ? '--' : scanTime,
-      time_out: (type === 'Exit') ? scanTime : '--',
-      status: (type === 'Late') ? 'Late' : ((type === 'Exit') ? 'Checked Out' : 'Checked In')
-    });
-  }
-  const q = document.getElementById('attendanceSearch')?.value.trim();
-  if (q) window.filterAttendanceTable();
-  else window.renderAttendanceTable(allAttendeesData);
-  window.updateAttendanceStats(allAttendeesData);
-};
+
 
 window.showIdleTapPrompt = function() {
   const fullCard = document.getElementById('bigRfidFullCard');
@@ -5316,8 +5251,12 @@ window.handleNewScan = function(scan) {
   const metaEl = document.getElementById('resultMetaTag');
 
   const timeStr = window.formatTime12h(scan.time);
-  let cleanMsg = (scan.message || '').replace(/\d{4}-\d{2}-\d{2}\s+(\d{1,2}:\d{2}:\d{2}(\s*[AaPp][Mm])?)/g, (m, t) => window.formatTime12h(t));
-  cleanMsg = cleanMsg.replace(/\b(\d{2}:\d{2}:\d{2})\b/g, (m, t) => window.formatTime12h(t));
+  // The firmware reports the scan time separately. Replace only that trailing time.
+  const message = String(scan.message || '');
+  const rawTime = String(scan.time || '');
+  const cleanMsg = rawTime && message.endsWith(rawTime)
+    ? message.slice(0, -rawTime.length) + timeStr
+    : message;
 
   idleView.style.display = 'none';
   resultView.style.display = 'flex';
@@ -5336,8 +5275,7 @@ window.handleNewScan = function(scan) {
     subEl.innerText = `Recorded at ${timeStr} \u2022 Late Entrance`;
     metaEl.innerText = `Card UID: ${scan.uid}`;
     window.playAudioTone('alert');
-    window.optimisticAddAttendee(scan, 'Late');
-    window.loadAttendanceLog();
+
   } else if (scan.type === 'Entrance' || scan.type === 'Exit') {
     fullCard.className = 'rfid-panel-fullcard theme-success';
     badge.innerText = `${scan.type.toUpperCase()} RECORDED`;
@@ -5345,8 +5283,7 @@ window.handleNewScan = function(scan) {
     subEl.innerText = `Recorded at ${timeStr} \u2022 ${scan.type}`;
     metaEl.innerText = `Card UID: ${scan.uid}`;
     window.playAudioTone('success');
-    window.optimisticAddAttendee(scan, scan.type);
-    window.loadAttendanceLog();
+
   } else if (scan.type === 'Registration') {
     fullCard.className = 'rfid-panel-fullcard theme-success';
     badge.innerText = 'CARD ALLOCATED';
@@ -5355,6 +5292,13 @@ window.handleNewScan = function(scan) {
     metaEl.innerText = `UID: ${scan.uid} \u2022 ${timeStr}`;
     window.playAudioTone('success');
     window.loadCardsDatabase();
+  } else if (scan.type === 'StorageError') {
+    fullCard.className = 'rfid-panel-fullcard theme-error';
+    badge.innerText = 'SAVE FAILED';
+    nameEl.innerText = scan.name;
+    subEl.innerText = scan.message;
+    metaEl.innerText = scan.uid;
+    window.playAudioTone('alert');
   } else if (scan.type === 'Rejected') {
     fullCard.className = 'rfid-panel-fullcard theme-error';
     badge.innerText = 'ACCESS DENIED';
@@ -5409,7 +5353,6 @@ window.escapeHtml = function(str) {
 
 window.addEventListener('DOMContentLoaded', () => {
   window.initTheme();
-  window.autoSyncTime(); // Automatically sync date & time upon opening webapp
   window.pollStatus();
   window.loadAttendanceLog();
 
@@ -5450,7 +5393,7 @@ window.addEventListener('DOMContentLoaded', () => {
   const now = new Date();
   now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
   document.getElementById('modalDateTimeInput').value = now.toISOString().slice(0, 16);
-  document.getElementById('sessionTitleInput').value = 'Attendance ' + now.toISOString().slice(0, 10);
+  document.getElementById('sessionTitleInput').value = 'Attendance ' + window.formatDate(now.toISOString().slice(0, 10));
 });
 </script>
 </body>
@@ -5478,6 +5421,7 @@ void handleStatus() {
   else if (regState == REG_SAME_CARD) regStateStr = "same_card";
   else if (regState == REG_CONFLICT) regStateStr = "conflict";
   else if (regState == REG_TIMEOUT) regStateStr = "timeout";
+  else if (regState == REG_STORAGE_ERROR) regStateStr = "storage_error";
   else if (regState == REG_CANCELLED) regStateStr = "cancelled";
 
   String json = "{";
@@ -5493,28 +5437,27 @@ void handleStatus() {
   json += "\"is_settings_open\":" + String(isSettingsOpen ? "true" : "false") + ",";
   json += "\"reg_state\":\"" + regStateStr + "\",";
   json += "\"registered_count\":" + String(registeredCards.size()) + ",";
-  json += "\"attendance_count\":" + String(attendanceRecords.size()) + ",";
-  json += "\"history_count\":" + String(sessionHistory.size()) + ",";
+  json += "\"attendance_count\":" + String(sessions.rows.size()) + ",";
+  json += "\"history_count\":" + String(sessions.history.size()) + ",";
+  json += "\"storage_ready\":" + String(sessions.available ? "true" : "false") + ",";
+  json += "\"storage_error\":\"" + escapeJson(sessions.error.c_str()) + "\",";
+  json += "\"storage_notice\":\"" + escapeJson(sessions.notice.c_str()) + "\",";
+  json += "\"recovery_available\":" + String(sessions.available && sessions.hasDraft() && !sessionActive ? "true" : "false") + ",";
+  json += "\"session_saved\":" + String(sessions.saved() ? "true" : "false") + ",";
+  json += "\"session_id\":\"" + escapeJson(sessions.live.id.c_str()) + "\",";
+  json += "\"session_revision\":" + String(sessions.live.revision) + ",";
   json += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
   json += "\"total_heap\":" + String(ESP.getHeapSize()) + ",";
   // High-performance LittleFS metrics caching to ensure sub-millisecond status polling
   static unsigned long lastFsQueryMillis = 0;
   static size_t cachedFsUsed = 0;
   static size_t cachedFsTotal = 0;
-  if (cachedFsTotal == 0 || millis() - lastFsQueryMillis > 20000) {
+  if (fsMounted && (cachedFsTotal == 0 || millis() - lastFsQueryMillis > 20000)) {
     lastFsQueryMillis = millis();
+    cachedFsTotal = LittleFS.totalBytes();
     cachedFsUsed = LittleFS.usedBytes();
-    size_t tot = LittleFS.totalBytes();
-    if (tot == 0) {
-      const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "spiffs");
-      if (!part) part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "spiffs");
-      if (!part) part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
-      if (!part) part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_LITTLEFS, NULL);
-      cachedFsTotal = part ? part->size : 1966080;
-    } else {
-      cachedFsTotal = tot;
-    }
   }
+
   size_t fsUsedBytes = cachedFsUsed;
   size_t fsTotalBytes = cachedFsTotal;
   size_t fsFreeBytes = (fsTotalBytes > fsUsedBytes) ? (fsTotalBytes - fsUsedBytes) : 0;
@@ -5562,14 +5505,20 @@ void handleStatus() {
 void handleSetTime() {
   wakeLcd();
   if (server.hasArg("epoch")) {
-    long epoch = server.arg("epoch").toInt();
+    String raw = server.arg("epoch");
+    char* end = nullptr;
+    int64_t epoch = strtoll(raw.c_str(), &end, 10);
+    if (!raw.length() || *end || epoch < 1 || epoch > 253402214399LL) {
+      apiError(400, "Invalid clock time."); return;
+    }
     long tz_offset = 0;
     if (server.hasArg("tz_offset")) {
       tz_offset = server.arg("tz_offset").toInt(); // browser offset in minutes
     }
+    if (tz_offset < -840 || tz_offset > 840) { apiError(400, "Invalid timezone offset."); return; }
     time_t local_sec = epoch - (tz_offset * 60);
     struct timeval tv = { local_sec, 0 };
-    settimeofday(&tv, NULL);
+    if (settimeofday(&tv, NULL) != 0) { apiError(400, "Clock sync failed."); return; }
     isTimeSet = true;
     Serial.println("[TIME] Synchronized: " + getCurrentTimeString());
     server.send(200, "application/json", "{\"success\":true,\"message\":\"Time synchronized!\",\"time\":\"" + getCurrentTimeString() + "\"}");
@@ -5578,81 +5527,94 @@ void handleSetTime() {
   }
 }
 
-void handleStartSession() {
-  wakeLcd();
-  if (!isTimeSet) {
-    server.send(400, "application/json", "{\"success\":false,\"message\":\"Please set system clock first before starting attendance session!\"}");
-    return;
-  }
-  if (server.hasArg("clear_previous") && server.arg("clear_previous") == "1") {
-    attendanceRecords.clear();
-    activeResumedSessionId = "";
-  }
-  if (server.hasArg("type")) {
-    String t = server.arg("type");
-    if (t == "Exit" || t == "Entrance") {
-      sessionType = t;
-    }
-  }
-  if (server.hasArg("title")) {
-    String st = server.arg("title");
-    st.trim();
-    if (st.length() > 0) sessionTitle = st;
-  }
-  sessionGraceMinutes = 0; // Default to 0 (optional / no late rule)
-  if (server.hasArg("grace_minutes")) {
-    sessionGraceMinutes = server.arg("grace_minutes").toInt();
-    if (sessionGraceMinutes < 0) sessionGraceMinutes = 0;
-  }
+void syncLiveMetadata() {
+  lastProcessedCardUid = "";
+  sessionTitle = sessions.live.title.c_str();
+  sessionType = sessions.live.type.c_str();
+  sessionStartTime = sessions.live.start;
+  sessionGraceMinutes = sessions.live.grace;
+}
 
+bool checkSessionStart() {
+  if (!sessions.available) { storageError(); return false; }
+  if (!isTimeSet) { apiError(400, "Set the clock before starting or continuing a session."); return false; }
+  if (sessions.hasDraft()) { apiError(409, "Continue or end the existing session first."); return false; }
+  return true;
+}
+
+void handleStartSession() {
+  if (!checkSessionStart()) return;
+  attendance::Session next;
+  next.start = time(nullptr);
+  next.id = "sess_" + std::to_string(next.start) + "_" + std::to_string(esp_random());
+  String title = server.arg("title");
+  title.trim();
+  next.title = title.length() ? title.c_str() : "General Session";
+  next.type = server.arg("type") == "Exit" ? "Exit" : "Entrance";
+  next.grace = std::max(0L, server.arg("grace_minutes").toInt());
+  next.date = getCurrentDateString().c_str();
+  if (!sessions.start(next)) { storageError(); return; }
+  syncLiveMetadata();
   sessionActive = true;
-  sessionStartTime = time(nullptr);
-  if (sessionStartTime <= 0) sessionStartTime = (time_t)(millis() / 1000);
-  Serial.printf("[SESSION STARTED] Title: '%s' | Mode: %s | Grace: %d mins\n", sessionTitle.c_str(), sessionType.c_str(), sessionGraceMinutes);
-  server.send(200, "application/json", "{\"success\":true,\"message\":\"Session started!\",\"type\":\"" + sessionType + "\",\"title\":\"" + escapeJson(sessionTitle) + "\",\"grace_minutes\":" + String(sessionGraceMinutes) + "}");
+  wakeLcd();
+  server.send(200, "application/json", "{\"success\":true,\"message\":\"Session started!\",\"id\":\"" +
+    String(next.id.c_str()) + "\",\"type\":\"" + sessionType + "\",\"title\":\"" + escapeJson(sessionTitle) +
+    "\",\"grace_minutes\":" + String(sessionGraceMinutes) + "}");
+}
+
+void handleRecoverSession() {
+  if (!sessions.available) { storageError(); return; }
+  if (!isTimeSet || !sessions.hasDraft() || server.arg("id") != sessions.live.id.c_str()) {
+    apiError(409, "Synchronize the clock and select the interrupted session."); return;
+  }
+  syncLiveMetadata();
+  sessionActive = true;
+  wakeLcd();
+  server.send(200, "application/json", "{\"success\":true,\"message\":\"Session continued.\"}");
+}
+
+bool matchesActiveSession() {
+  if (server.hasArg("session_id") && server.arg("session_id") != sessions.live.id.c_str()) {
+    apiError(409, "The active session changed. Refresh the dashboard."); return false;
+  }
+  return true;
 }
 
 void handleStopSession() {
-  wakeLcd();
+  if (!matchesActiveSession()) return;
+  if (!sessionActive) { apiError(409, "There is no active session."); return; }
+  if (!sessions.finish(getCurrentDateString().c_str(), getCurrentTime12h().c_str())) { storageError(); return; }
   sessionActive = false;
-  activeResumedSessionId = "";
-  Serial.println("[SESSION STOPPED]");
+  wakeLcd();
   server.send(200, "application/json", "{\"success\":true,\"message\":\"Session ended!\"}");
 }
 
-void handleToggleMode() {
-  wakeLcd();
-  if (sessionType == "Entrance") {
-    sessionType = "Exit";
-  } else {
-    sessionType = "Entrance";
+void changeMode(const String& mode) {
+  if (!matchesActiveSession()) return;
+  if (sessions.hasDraft()) {
+    if (!sessionActive) { apiError(409, "Continue the interrupted session first."); return; }
+    if (!sessions.setMode(mode.c_str())) { storageError(); return; }
   }
-  Serial.println("[SESSION MODE TOGGLED] Now: " + sessionType);
-  server.send(200, "application/json", "{\"success\":true,\"message\":\"Mode changed!\",\"type\":\"" + sessionType + "\"}");
+  if (mode != sessionType) lastProcessedCardUid = "";
+  sessionType = mode;
+  wakeLcd();
+  server.send(200, "application/json", "{\"success\":true,\"message\":\"Mode updated!\",\"type\":\"" + mode + "\"}");
 }
 
-void handleSetMode() {
-  wakeLcd();
-  String target = "";
-  if (server.hasArg("mode")) target = server.arg("mode");
-  else if (server.hasArg("type")) target = server.arg("type");
+void handleToggleMode() { changeMode(sessionType == "Entrance" ? "Exit" : "Entrance"); }
 
-  if (target.equalsIgnoreCase("Exit") || target.equalsIgnoreCase("OUT")) {
-    sessionType = "Exit";
-  } else if (target.equalsIgnoreCase("Entrance") || target.equalsIgnoreCase("IN")) {
-    sessionType = "Entrance";
-  } else {
-    sessionType = (sessionType == "Entrance") ? "Exit" : "Entrance";
-  }
-  Serial.println("[SESSION MODE SET] Now: " + sessionType);
-  server.send(200, "application/json", "{\"success\":true,\"message\":\"Mode updated!\",\"type\":\"" + sessionType + "\"}");
+void handleSetMode() {
+  String target = server.hasArg("mode") ? server.arg("mode") : server.arg("type");
+  if (target.equalsIgnoreCase("Exit") || target.equalsIgnoreCase("OUT")) changeMode("Exit");
+  else if (target.equalsIgnoreCase("Entrance") || target.equalsIgnoreCase("IN")) changeMode("Entrance");
+  else handleToggleMode();
 }
 
 void handleClearSession() {
+  if (!matchesActiveSession()) return;
+  if (!sessionActive) { apiError(409, "There is no active session."); return; }
+  if (!sessions.clearRows()) { storageError(); return; }
   wakeLcd();
-  attendanceRecords.clear();
-  activeResumedSessionId = "";
-  Serial.println("[SESSION ROSTER CLEARED]");
   server.send(200, "application/json", "{\"success\":true,\"message\":\"Attendance log reset!\"}");
 }
 
@@ -5843,9 +5805,8 @@ void handleRgbBrightness() {
 
 void handleLcdTest() {
   wakeLcd();
-  if (!lcdAvailable) {
-    initLcd();
-  }
+
+
   if (lcdAvailable) {
     lcd.clear();
     lcd.setCursor(0, 0);
@@ -5854,15 +5815,9 @@ void handleLcdTest() {
     lcd.print(centerText("GPIO 14 PWM 100%"));
     lcdMessageUntil = millis() + 4000;
   }
-  // Visibly pulse GPIO 14 PWM backlight
-  for (int p = 0; p < 2; p++) {
-    applyLcdPwm(30);
-    delay(200);
-    applyLcdPwm(255);
-    delay(250);
-  }
-  applyLcdPwm(lcdActiveBrightness);
-  server.send(200, "application/json", "{\"success\":true,\"message\":\"Display tested: Backlight pulsed on GPIO 14.\"}");
+  lcdTestStart = millis();
+  lcdTestRunning = true;
+  server.send(200, "application/json", "{\"success\":true,\"message\":\"Backlight test started.\"}");
 }
 
 void handleRgbTest() {
@@ -5899,26 +5854,22 @@ void handleSystemReboot() {
 }
 
 void handleDeviceReset() {
+  if (!attendancePartition()) {
+    apiError(409, sessions.error.c_str());
+    return;
+  }
   Serial.println("[SYSTEM] Device Reset requested. Erasing all data & restoring factory defaults...");
 
-  // 1. Erase all registered cards
-  registeredCards.clear();
-  if (LittleFS.exists("/cards.txt")) LittleFS.remove("/cards.txt");
-  if (LittleFS.exists("/cards.json")) LittleFS.remove("/cards.json");
-  if (LittleFS.exists("/cards.csv")) LittleFS.remove("/cards.csv");
-
-  // 2. Erase all session history
-  for (const auto& item : sessionHistory) {
-    String p = "/" + item.id + ".txt";
-    if (LittleFS.exists(p.c_str())) LittleFS.remove(p.c_str());
-  }
-  sessionHistory.clear();
-  if (LittleFS.exists("/history_idx.txt")) LittleFS.remove("/history_idx.txt");
-
-  // 3. Clear active session & records
-  attendanceRecords.clear();
+  // Explicit factory reset also clears interrupted work, legacy files and staging files.
+  if (fsMounted) LittleFS.end();
+  fsMounted = false;
+  sessions.available = sessions.archivesReadable = false;
   sessionActive = false;
-  sessionTitle = "";
+  if (!LittleFS.format()) {
+    sessions.error = "Could not reset attendance storage.";
+    apiError(500, sessions.error.c_str()); return;
+  }
+  registeredCards.clear();
 
   // 4. Wipe flash preferences
   prefs.begin("rfid_att", false);
@@ -5950,116 +5901,100 @@ void handleDeviceReset() {
   ESP.restart();
 }
 
-void handleExportSystemBackup() {
-  String json = "{\r\n";
-  json += "  \"backup_version\": \"2.0\",\r\n";
-  json += "  \"created_at\": \"" + getCurrentDateString() + " " + getCurrentTimeString() + "\",\r\n";
-  json += "  \"system_info\": {\r\n";
-  json += "    \"require_registration\": " + String(requireRegistration ? "true" : "false") + ",\r\n";
-  json += "    \"session_type\": \"" + escapeJson(sessionType) + "\",\r\n";
-  json += "    \"session_title\": \"" + escapeJson(sessionTitle) + "\"\r\n";
-  json += "  },\r\n";
-  json += "  \"registered_cards\": [\r\n";
-  for (size_t i = 0; i < registeredCards.size(); i++) {
-    const auto& c = registeredCards[i];
-    if (i > 0) json += ",\r\n";
-    json += "    {\"uid\":\"" + escapeJson(c.uid) + "\",\"name\":\"" + escapeJson(c.name) + "\",\"student_id\":\"" + escapeJson(c.studentId) + "\",\"reg_date\":\"" + escapeJson(c.regDate) + "\"}";
-  }
-  json += "\r\n  ],\r\n";
-  json += "  \"saved_sessions\": [\r\n";
-  for (size_t i = 0; i < sessionHistory.size(); i++) {
-    const auto& s = sessionHistory[i];
-    if (i > 0) json += ",\r\n";
-    json += "    {\"id\":\"" + escapeJson(s.id) + "\",\"title\":\"" + escapeJson(s.title) + "\",\"type\":\"" + escapeJson(s.type) + "\",\"date\":\"" + escapeJson(s.dateStr) + "\",\"save_time\":\"" + escapeJson(s.saveTime) + "\",\"attendees\":" + String(s.attendeeCount) + "}";
-  }
-  json += "\r\n  ]\r\n";
-  json += "}\r\n";
+void beginStream(const char* mime, const String& filename = "") {
+  if (filename.length()) server.sendHeader("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, mime, "");
+}
 
-  String fname = "attendance_backup_" + sanitizeFilename(getCurrentDateString()) + ".json";
-  server.sendHeader("Content-Disposition", "attachment; filename=\"" + fname + "\"");
-  server.send(200, "application/json", json);
+String quoted(const std::string& value) { return attendance::jsonQuote(value).c_str(); }
+
+String sessionFields(const attendance::Session& s) {
+  return "\"id\":" + quoted(s.id) + ",\"title\":" + quoted(s.title) + ",\"type\":" + quoted(s.type) +
+    ",\"date\":" + quoted(s.date) + ",\"save_time\":" + quoted(s.saveTime) +
+    ",\"attendee_count\":" + String(s.count) + ",\"grace_minutes\":" + String(s.grace) +
+    ",\"session_start\":" + String((long long)s.start);
+}
+
+String rowJson(const attendance::Row& r, unsigned index) {
+  return "{\"index\":" + String(index + 1) + ",\"uid\":" + quoted(r.uid) + ",\"name\":" + quoted(r.name) +
+    ",\"student_id\":" + quoted(r.studentId) + ",\"time_in\":" + quoted(r.inTime) +
+    ",\"time_out\":" + quoted(r.outTime) + ",\"status\":" + quoted(r.status) +
+    ",\"in_timestamp\":" + String((long long)r.inTimestamp) + ",\"out_timestamp\":" + String((long long)r.outTimestamp) + "}";
+}
+
+void sendRow(const attendance::Row& r, unsigned index) {
+  server.sendContent((index ? "," : "") + rowJson(r, index));
+}
+
+void sendLiveRows() {
+  for (unsigned i = 0; i < sessions.rows.size(); ++i) sendRow(sessions.rows[i], i);
+}
+
+void handleExportSystemBackup() {
+  if (!sessions.archivesReadable) { storageError(); return; }
+  for (const auto& s : sessions.history) if (!sessions.read(s)) { storageError(); return; }
+  beginStream("application/json", "attendance_backup_" + sanitizeFilename(getCurrentDateString()) + ".json");
+  server.sendContent("{\"backup_version\":\"3.0\",\"created_at\":\"" + escapeJson(getCurrentTimeString()) +
+    "\",\"system_info\":{\"require_registration\":" + String(requireRegistration ? "true" : "false") +
+    ",\"session_type\":\"" + escapeJson(sessionType) + "\",\"session_title\":\"" + escapeJson(sessionTitle) +
+    "\",\"lcd_timeout\":" + String(lcdStandbyTimeoutMs) + ",\"lcd_brightness\":" + String(lcdActiveBrightness) +
+    ",\"lcd_dim_duration\":" + String(lcdDimDurationMs) + ",\"rgb_brightness\":" + String(rgbActiveBrightness) +
+    ",\"card_debounce\":" + String(cardDebounceMs) + ",\"show_lcd_wifi\":" + String(showLcdWifiGuide ? "true" : "false") +
+    ",\"wifi_ssid\":\"" + escapeJson(currentApSsid) + "\"},\"registered_cards\":[");
+  for (unsigned i = 0; i < registeredCards.size(); ++i) {
+    const auto& c = registeredCards[i];
+    server.sendContent(String(i ? "," : "") + "{\"uid\":\"" + escapeJson(c.uid) + "\",\"name\":\"" + escapeJson(c.name) +
+      "\",\"student_id\":\"" + escapeJson(c.studentId) + "\",\"reg_date\":\"" + escapeJson(c.regDate) + "\"}");
+  }
+  server.sendContent("],\"saved_sessions\":[");
+  for (unsigned i = 0; i < sessions.history.size(); ++i) {
+    const auto& s = sessions.history[i];
+    server.sendContent(String(i ? ",{" : "{") + sessionFields(s) + ",\"attendees\":" + String(s.count) + ",\"records\":[");
+    if (!sessions.read(s, sendRow)) { server.client().stop(); return; }
+    server.sendContent("]}");
+  }
+  server.sendContent("],\"active_session\":");
+  if (sessions.hasDraft()) {
+    server.sendContent("{" + sessionFields(sessions.live) + ",\"records\":[");
+    sendLiveRows();
+    server.sendContent("]}");
+  } else server.sendContent("null");
+  server.sendContent("}"); server.sendContent("");
 }
 
 void handleImportCards() {
-  wakeLcd();
-  if (!server.hasArg("data")) {
-    server.send(400, "application/json", "{\"success\":false,\"message\":\"Missing card data\"}");
-    return;
-  }
+  if (!server.hasArg("data")) { apiError(400, "Missing card data"); return; }
   String data = server.arg("data");
-  int importedCount = 0;
-  int skippedCount = 0;
-
-  int startIdx = 0;
-  while (startIdx < data.length()) {
-    int nextNewline = data.indexOf('\n', startIdx);
-    String line;
-    if (nextNewline == -1) {
-      line = data.substring(startIdx);
-      startIdx = data.length();
-    } else {
-      line = data.substring(startIdx, nextNewline);
-      startIdx = nextNewline + 1;
-    }
+  const size_t before = registeredCards.size();
+  unsigned skipped = 0;
+  size_t pos = 0;
+  while (pos < data.length()) {
+    int end = data.indexOf('\n', pos);
+    if (end < 0) end = data.length();
+    String line = data.substring(pos, end); pos = end + 1;
     line.trim();
-    if (line.length() == 0 || line.startsWith("#") || line.startsWith("Index") || line.startsWith("Owner Name")) continue;
-
-    char delim = (line.indexOf('\t') != -1) ? '\t' : ',';
-    int p1 = line.indexOf(delim);
-    if (p1 == -1) continue;
-    int p2 = line.indexOf(delim, p1 + 1);
-
-    String name = "";
-    String sId = "";
-    String uid = "";
-
-    if (p2 == -1) {
-      name = sanitizeField(line.substring(0, p1));
-      sId = sanitizeField(line.substring(p1 + 1));
-    } else {
-      int p3 = line.indexOf(delim, p2 + 1);
-      String f0 = line.substring(0, p1);
-      f0.trim();
-      bool firstIsNum = true;
-      for (size_t k = 0; k < f0.length(); k++) {
-        if (!isDigit(f0[k])) { firstIsNum = false; break; }
-      }
-
-      if (firstIsNum && p3 != -1) {
-        name = sanitizeField(line.substring(p1 + 1, p2));
-        sId = sanitizeField(line.substring(p2 + 1, p3));
-        int p4 = line.indexOf(delim, p3 + 1);
-        uid = sanitizeField(p4 != -1 ? line.substring(p3 + 1, p4) : line.substring(p3 + 1));
-      } else {
-        name = sanitizeField(line.substring(0, p1));
-        sId = sanitizeField(line.substring(p1 + 1, p2));
-        uid = sanitizeField(p3 != -1 ? line.substring(p2 + 1, p3) : line.substring(p2 + 1));
-      }
-    }
-
-    if (name.length() == 0) continue;
-    uid.toUpperCase();
-
-    if (uid.length() > 0) {
-      if (isCardRegistered(uid)) {
-        skippedCount++;
-        continue;
-      }
-      RegisteredCard nc;
-      nc.uid = uid;
-      nc.name = name;
-      nc.studentId = sId;
-      nc.regDate = getCurrentDateString();
-      registeredCards.push_back(nc);
-      importedCount++;
-    }
+    if (line.startsWith("\xef\xbb\xbf")) line.remove(0, 3);
+    if (!line.length() || line.startsWith("#")) continue;
+    std::vector<std::string> fields;
+    if (!attendance::parseDelimited(line.c_str(), line.indexOf('\t') >= 0 ? '\t' : ',', fields) || fields.size() < 3) { ++skipped; continue; }
+    if (fields[0] == "Index" || fields[0] == "Owner Name") continue;
+    bool indexed = fields.size() >= 4 && !fields[0].empty() && fields[0].find_first_not_of("0123456789") == std::string::npos;
+    size_t first = indexed ? 1 : 0;
+    RegisteredCard c;
+    c.name = sanitizeField(fields[first].c_str());
+    c.studentId = sanitizeField(fields[first + 1].c_str());
+    c.uid = sanitizeField(fields[first + 2].c_str()); c.uid.toUpperCase();
+    c.regDate = fields.size() > first + 3 ? sanitizeField(fields[first + 3].c_str()) : getCurrentDateString();
+    if (!c.uid.length() || !c.name.length() || isCardRegistered(c.uid)) { ++skipped; continue; }
+    registeredCards.push_back(c);
   }
-
-  if (importedCount > 0) {
-    saveRegisteredCards();
+  size_t imported = registeredCards.size() - before;
+  if (imported && !saveRegisteredCards()) {
+    registeredCards.resize(before); apiError(507, "Could not save imported cards."); return;
   }
-
-  server.send(200, "application/json", "{\"success\":true,\"imported\":" + String(importedCount) + ",\"skipped\":" + String(skippedCount) + ",\"message\":\"Imported " + String(importedCount) + " cards (" + String(skippedCount) + " skipped duplicate UIDs).\"}");
+  server.send(200, "application/json", "{\"success\":true,\"imported\":" + String(imported) +
+    ",\"skipped\":" + String(skipped) + ",\"message\":\"Imported " + String(imported) + " cards. Skipped " + String(skipped) + ".\"}");
 }
 
 void handleSettingsState() {
@@ -6079,511 +6014,96 @@ void handleSettingsState() {
 }
 
 void handleGetAttendance() {
-  String json = "[";
-  json.reserve(attendanceRecords.size() * 128 + 16);
-  for (size_t i = 0; i < attendanceRecords.size(); i++) {
-    if (i > 0) json += ",";
-    json += "{";
-    json += "\"index\":" + String(i + 1) + ",";
-    json += "\"uid\":\"" + escapeJson(attendanceRecords[i].uid) + "\",";
-    json += "\"name\":\"" + escapeJson(attendanceRecords[i].name) + "\",";
-    json += "\"student_id\":\"" + escapeJson(attendanceRecords[i].studentId) + "\",";
-    json += "\"time_in\":\"" + escapeJson(attendanceRecords[i].inTime) + "\",";
-    json += "\"time_out\":\"" + escapeJson(attendanceRecords[i].outTime) + "\",";
-    json += "\"status\":\"" + escapeJson(attendanceRecords[i].status) + "\"";
-    json += "}";
-  }
-  json += "]";
-  server.send(200, "application/json", json);
+  beginStream("application/json");
+  server.sendContent("["); sendLiveRows(); server.sendContent("]"); server.sendContent("");
 }
 
-
 void handleSaveSession() {
-  wakeLcd();
-  if (attendanceRecords.empty()) {
-    server.send(200, "application/json", "{\"success\":false,\"message\":\"No attendance records to save in this session.\"}");
-    return;
-  }
-  String sessId = saveCurrentSessionToHistory();
-  server.send(200, "application/json", "{\"success\":true,\"id\":\"" + sessId + "\",\"message\":\"Session saved to history successfully!\"}");
+  if (!matchesActiveSession()) return;
+  if (!sessionActive) { apiError(409, "There is no active session."); return; }
+  if (!sessions.save(getCurrentDateString().c_str(), getCurrentTime12h().c_str())) { storageError(); return; }
+  server.send(200, "application/json", "{\"success\":true,\"id\":\"" + String(sessions.live.id.c_str()) +
+    "\",\"message\":\"Session saved to history successfully!\"}");
 }
 
 void handleGetHistory() {
-  String json = "[";
-  json.reserve(sessionHistory.size() * 140 + 16);
-  for (size_t i = 0; i < sessionHistory.size(); i++) {
-    if (i > 0) json += ",";
-    json += "{";
-    json += "\"id\":\"" + escapeJson(sessionHistory[i].id) + "\",";
-    json += "\"title\":\"" + escapeJson(sessionHistory[i].title) + "\",";
-    json += "\"type\":\"" + escapeJson(sessionHistory[i].type) + "\",";
-    json += "\"date\":\"" + escapeJson(sessionHistory[i].dateStr) + "\",";
-    json += "\"save_time\":\"" + escapeJson(sessionHistory[i].saveTime) + "\",";
-    json += "\"attendee_count\":" + String(sessionHistory[i].attendeeCount);
-    json += "}";
-  }
-  json += "]";
-  server.send(200, "application/json", json);
+  if (!sessions.archivesReadable) { storageError(); return; }
+  beginStream("application/json");
+  server.sendContent("[");
+  for (unsigned i = 0; i < sessions.history.size(); ++i)
+    server.sendContent(String(i ? ",{" : "{") + sessionFields(sessions.history[i]) + "}");
+  server.sendContent("]"); server.sendContent("");
+}
+
+const attendance::Session* requestedArchive() {
+  if (!sessions.archivesReadable) { storageError(); return nullptr; }
+  if (!server.hasArg("id")) { apiError(400, "Missing session ID."); return nullptr; }
+  auto* item = sessions.find(server.arg("id").c_str());
+  if (!item) apiError(404, "Saved session not found.");
+  return item;
 }
 
 void handleGetHistorySession() {
-  if (!server.hasArg("id")) {
-    server.send(400, "application/json", "{\"success\":false,\"message\":\"Missing session id\"}");
-    return;
-  }
-  String id = server.arg("id");
-  id.trim();
-  SavedSessionItem* targetItem = nullptr;
-  for (auto& item : sessionHistory) {
-    if (item.id == id || item.id.equalsIgnoreCase(id)) {
-      targetItem = &item;
-      break;
-    }
-  }
-  if (!targetItem) {
-    server.send(404, "application/json", "{\"success\":false,\"message\":\"Session not found\"}");
-    return;
-  }
+  const auto* s = requestedArchive();
+  if (!s) return;
+  if (!sessions.read(*s)) { storageError(); return; }
+  beginStream("application/json");
+  server.sendContent("{\"success\":true," + sessionFields(*s) + ",\"records\":[");
+  if (!sessions.read(*s, sendRow)) { server.client().stop(); return; }
+  server.sendContent("]}"); server.sendContent("");
+}
 
-  String json = "{";
-  json.reserve(2048);
-  json += "\"success\":true,";
-  json += "\"id\":\"" + escapeJson(targetItem->id) + "\",";
-  json += "\"title\":\"" + escapeJson(targetItem->title) + "\",";
-  json += "\"type\":\"" + escapeJson(targetItem->type) + "\",";
-  json += "\"date\":\"" + escapeJson(targetItem->dateStr) + "\",";
-  json += "\"save_time\":\"" + escapeJson(targetItem->saveTime) + "\",";
-  json += "\"attendee_count\":" + String(targetItem->attendeeCount) + ",";
-  json += "\"grace_minutes\":" + String(targetItem->graceMinutes) + ",";
-  json += "\"records\":[";
+void beginCsv(const String& title) {
+  beginStream("text/csv", sanitizeFilename(title) + ".csv");
+  server.sendContent("Index,Attendee Name,ID Number,Card UID,Time IN,Time OUT,Status,Session Title\r\n");
+}
 
-  // Robust path lookup with all 4 fallbacks
-  String cleanId = targetItem->id;
-  if (cleanId.startsWith("/")) cleanId = cleanId.substring(1);
-  String p1 = "/" + cleanId + ".txt";
-  String p2 = cleanId + ".txt";
-  String p3 = "/" + id + ".txt";
-  String p4 = id + ".txt";
-
-  File f;
-  if (LittleFS.exists(p1.c_str())) f = LittleFS.open(p1.c_str(), "r");
-  else if (LittleFS.exists(p2.c_str())) f = LittleFS.open(p2.c_str(), "r");
-  else if (LittleFS.exists(p3.c_str())) f = LittleFS.open(p3.c_str(), "r");
-  else if (LittleFS.exists(p4.c_str())) f = LittleFS.open(p4.c_str(), "r");
-
-  bool first = true;
-  int recordCount = 0;
-
-  if (f) {
-    while (f.available()) {
-      String line = f.readStringUntil('\n');
-      line.trim();
-      if (line.length() == 0) continue;
-
-      char delim = '\t';
-      if (line.indexOf('\t') == -1 && line.indexOf(',') != -1) delim = ',';
-      int t1 = line.indexOf(delim);
-      int t2 = line.indexOf(delim, t1 + 1);
-      int t3 = line.indexOf(delim, t2 + 1);
-      int t4 = line.indexOf(delim, t3 + 1);
-      int t5 = line.indexOf(delim, t4 + 1);
-
-      if (t1 != -1) {
-        String name = line.substring(0, t1);
-        String sId = (t2 != -1) ? line.substring(t1 + 1, t2) : "";
-        String uid = (t2 != -1 && t3 != -1) ? line.substring(t2 + 1, t3) : ((t2 != -1) ? line.substring(t2 + 1) : "");
-        String inTime = (t3 != -1 && t4 != -1) ? line.substring(t3 + 1, t4) : ((t3 != -1) ? line.substring(t3 + 1) : "--");
-        String outTime = (t4 != -1 && t5 != -1) ? line.substring(t4 + 1, t5) : ((t4 != -1) ? line.substring(t4 + 1) : "--");
-        String status = (t5 != -1) ? line.substring(t5 + 1) : "Checked In";
-
-        name.trim(); sId.trim(); uid.trim(); inTime.trim(); outTime.trim(); status.trim();
-
-        if (!first) json += ",";
-        first = false;
-        json += "{";
-        json += "\"name\":\"" + escapeJson(name) + "\",";
-        json += "\"student_id\":\"" + escapeJson(sId) + "\",";
-        json += "\"uid\":\"" + escapeJson(uid) + "\",";
-        json += "\"time_in\":\"" + escapeJson(inTime) + "\",";
-        json += "\"time_out\":\"" + escapeJson(outTime) + "\",";
-        json += "\"status\":\"" + escapeJson(status) + "\"";
-        json += "}";
-        recordCount++;
-      }
-    }
-    f.close();
-  }
-
-  // In-memory fallback if flash file was empty or missing but RAM holds the records for this session
-  if (recordCount == 0 && targetItem->attendeeCount > 0) {
-    if (targetItem->id == lastSavedSessionId || targetItem->id == activeResumedSessionId || (attendanceRecords.size() == (size_t)targetItem->attendeeCount)) {
-      for (const auto& r : attendanceRecords) {
-        String status = r.status.length() > 0 ? r.status : "Checked In";
-        if (status == "Checked In") {
-          if (r.inTime.length() > 0 && r.inTime != "--" && r.outTime.length() > 0 && r.outTime != "--") status = "Completed";
-          else if (r.outTime.length() > 0 && r.outTime != "--") status = "Checked Out";
-        }
-
-        if (!first) json += ",";
-        first = false;
-        json += "{";
-        json += "\"name\":\"" + escapeJson(r.name) + "\",";
-        json += "\"student_id\":\"" + escapeJson(r.studentId) + "\",";
-        json += "\"uid\":\"" + escapeJson(r.uid) + "\",";
-        json += "\"time_in\":\"" + escapeJson(r.inTime) + "\",";
-        json += "\"time_out\":\"" + escapeJson(r.outTime) + "\",";
-        json += "\"status\":\"" + escapeJson(status) + "\"";
-        json += "}";
-        recordCount++;
-      }
-    }
-  }
-
-  json += "]}";
-  server.send(200, "application/json", json);
+void sendCsvRow(const attendance::Row& r, unsigned index, const String& title) {
+  String line = String(index + 1);
+  for (const std::string* field : {&r.name, &r.studentId, &r.uid})
+    line += ",\"" + escapeCsv(field->c_str()) + "\"";
+  line += ",\"" + escapeCsv(reportTime(r.inTime.c_str())) + "\",\"" + escapeCsv(reportTime(r.outTime.c_str())) + "\"";
+  line += ",\"" + escapeCsv(r.status.c_str()) + "\"";
+  server.sendContent(line + ",\"" + escapeCsv(title) + "\"\r\n");
 }
 
 void handleExportHistoryCsv() {
-  if (!server.hasArg("id")) {
-    server.send(400, "text/plain", "Missing session id");
-    return;
-  }
-  String id = server.arg("id");
-  id.trim();
-  SavedSessionItem* targetItem = nullptr;
-  for (auto& item : sessionHistory) {
-    if (item.id == id || item.id.equalsIgnoreCase(id)) {
-      targetItem = &item;
-      break;
-    }
-  }
-
-  String sTitle = targetItem ? targetItem->title : "Session";
-  String csv = "Index,Attendee Name,ID Number,Card UID,Time IN,Time OUT,Status,Session Title\r\n";
-  csv.reserve(2048);
-
-  String path = targetItem ? ("/" + targetItem->id + ".txt") : ("/" + id + ".txt");
-  if (!LittleFS.exists(path.c_str())) path = targetItem ? (targetItem->id + ".txt") : (id + ".txt");
-  if (!LittleFS.exists(path.c_str())) path = "/" + id + ".txt";
-  if (!LittleFS.exists(path.c_str())) path = id + ".txt";
-
-  int idx = 1;
-  if (LittleFS.exists(path.c_str())) {
-    File f = LittleFS.open(path.c_str(), "r");
-    if (f) {
-      while (f.available()) {
-        String line = f.readStringUntil('\n');
-        line.trim();
-        if (line.length() == 0) continue;
-
-        char delim = '\t';
-        if (line.indexOf('\t') == -1 && line.indexOf(',') != -1) delim = ',';
-        int t1 = line.indexOf(delim);
-        int t2 = line.indexOf(delim, t1 + 1);
-        int t3 = line.indexOf(delim, t2 + 1);
-        int t4 = line.indexOf(delim, t3 + 1);
-        int t5 = line.indexOf(delim, t4 + 1);
-
-        if (t1 != -1) {
-          String name = line.substring(0, t1);
-          String sId = (t2 != -1) ? line.substring(t1 + 1, t2) : "";
-          String uid = (t2 != -1 && t3 != -1) ? line.substring(t2 + 1, t3) : ((t2 != -1) ? line.substring(t2 + 1) : "");
-          String inTime = (t3 != -1 && t4 != -1) ? line.substring(t3 + 1, t4) : ((t3 != -1) ? line.substring(t3 + 1) : "--");
-          String outTime = (t4 != -1 && t5 != -1) ? line.substring(t4 + 1, t5) : ((t4 != -1) ? line.substring(t4 + 1) : "--");
-          String status = (t5 != -1) ? line.substring(t5 + 1) : "Checked In";
-
-          name.trim(); sId.trim(); uid.trim(); inTime.trim(); outTime.trim(); status.trim();
-
-          csv += String(idx++) + ",";
-          csv += "\"" + escapeCsv(name) + "\",";
-          csv += "\"" + escapeCsv(sId) + "\",";
-          csv += "\"" + escapeCsv(uid) + "\",";
-          csv += "\"" + escapeCsv(inTime) + "\",";
-          csv += "\"" + escapeCsv(outTime) + "\",";
-          csv += "\"" + escapeCsv(status) + "\",";
-          csv += "\"" + escapeCsv(sTitle) + "\"\r\n";
-        }
-      }
-      f.close();
-    }
-  }
-
-  // In-memory fallback if file parsing yielded no records
-  if (idx == 1 && targetItem && targetItem->attendeeCount > 0) {
-    if (targetItem->id == lastSavedSessionId || (attendanceRecords.size() == (size_t)targetItem->attendeeCount)) {
-      for (const auto& r : attendanceRecords) {
-        String status = r.status.length() > 0 ? r.status : "Checked In";
-        if (status == "Checked In") {
-          if (r.inTime.length() > 0 && r.inTime != "--" && r.outTime.length() > 0 && r.outTime != "--") status = "Completed";
-          else if (r.outTime.length() > 0 && r.outTime != "--") status = "Checked Out";
-        }
-
-        csv += String(idx++) + ",";
-        csv += "\"" + escapeCsv(r.name) + "\",";
-        csv += "\"" + escapeCsv(r.studentId) + "\",";
-        csv += "\"" + escapeCsv(r.uid) + "\",";
-        csv += "\"" + escapeCsv(r.inTime) + "\",";
-        csv += "\"" + escapeCsv(r.outTime) + "\",";
-        csv += "\"" + escapeCsv(status) + "\",";
-        csv += "\"" + escapeCsv(sTitle) + "\"\r\n";
-      }
-    }
-  }
-
-  String dlName = sanitizeFilename(sTitle) + "_" + (targetItem ? targetItem->dateStr : "export") + ".csv";
-  server.sendHeader("Content-Disposition", "attachment; filename=\"" + dlName + "\"");
-  server.send(200, "text/csv; charset=utf-8", csv);
+  const auto* s = requestedArchive();
+  if (!s) return;
+  if (!sessions.read(*s)) { storageError(); return; }
+  String title = s->title.c_str(); beginCsv(title);
+  if (!sessions.read(*s, [&](const attendance::Row& r, unsigned i) { sendCsvRow(r, i, title); })) { server.client().stop(); return; }
+  server.sendContent("");
 }
 
 void handleDeleteHistorySession() {
-  if (!server.hasArg("id")) {
-    server.send(400, "application/json", "{\"success\":false,\"message\":\"Missing id\"}");
-    return;
-  }
-  String id = server.arg("id");
-  id.trim();
-  String path = "/" + id + ".txt";
-  if (LittleFS.exists(path.c_str())) LittleFS.remove(path.c_str());
-  path = id + ".txt";
-  if (LittleFS.exists(path.c_str())) LittleFS.remove(path.c_str());
-
-  for (size_t i = 0; i < sessionHistory.size(); i++) {
-    if (sessionHistory[i].id == id || sessionHistory[i].id.equalsIgnoreCase(id)) {
-      path = "/" + sessionHistory[i].id + ".txt";
-      if (LittleFS.exists(path.c_str())) LittleFS.remove(path.c_str());
-      path = sessionHistory[i].id + ".txt";
-      if (LittleFS.exists(path.c_str())) LittleFS.remove(path.c_str());
-
-      sessionHistory.erase(sessionHistory.begin() + i);
-      break;
-    }
-  }
-  saveHistoryIndex();
+  const auto* s = requestedArchive();
+  if (!s) return;
+  if (s->id == sessions.live.id) { apiError(409, "End the current session before deleting its archive."); return; }
+  std::string id = s->id;
+  if (!sessions.erase(id)) { storageError(); return; }
   server.send(200, "application/json", "{\"success\":true,\"message\":\"Session deleted from history.\"}");
 }
 
 void handleResumeHistorySession() {
-  wakeLcd();
-  if (!server.hasArg("id")) {
-    server.send(400, "application/json", "{\"success\":false,\"message\":\"Missing session id\"}");
-    return;
-  }
-  String id = server.arg("id");
-  id.trim();
-
-  SavedSessionItem* targetItem = nullptr;
-  size_t targetIdx = 0;
-  for (size_t i = 0; i < sessionHistory.size(); i++) {
-    if (sessionHistory[i].id == id || sessionHistory[i].id.equalsIgnoreCase(id)) {
-      targetItem = &sessionHistory[i];
-      targetIdx = i;
-      break;
-    }
-  }
-  if (!targetItem) {
-    server.send(404, "application/json", "{\"success\":false,\"message\":\"Session not found\"}");
-    return;
-  }
-
-  // Restore live session metadata
-  sessionActive = true;
-  sessionStartTime = time(nullptr);
-  sessionTitle = targetItem->title;
-  sessionType = targetItem->type;
-  sessionGraceMinutes = targetItem->graceMinutes;
-  activeResumedSessionId = targetItem->id;
-
-  std::vector<AttendanceRecord> restoredRecords;
-
-  // 1. Try reading saved attendees from LittleFS
-  String cleanId = targetItem->id;
-  if (cleanId.startsWith("/")) cleanId = cleanId.substring(1);
-  String p1 = "/" + cleanId + ".txt";
-  String p2 = cleanId + ".txt";
-  String p3 = "/" + id + ".txt";
-  String p4 = id + ".txt";
-
-  File f;
-  if (LittleFS.exists(p1.c_str())) f = LittleFS.open(p1.c_str(), "r");
-  else if (LittleFS.exists(p2.c_str())) f = LittleFS.open(p2.c_str(), "r");
-  else if (LittleFS.exists(p3.c_str())) f = LittleFS.open(p3.c_str(), "r");
-  else if (LittleFS.exists(p4.c_str())) f = LittleFS.open(p4.c_str(), "r");
-
-  if (f) {
-    while (f.available()) {
-      String line = f.readStringUntil('\n');
-      line.trim();
-      if (line.length() == 0) continue;
-
-      char delim = '\t';
-      if (line.indexOf('\t') == -1 && line.indexOf(',') != -1) delim = ',';
-      int t1 = line.indexOf(delim);
-      int t2 = line.indexOf(delim, t1 + 1);
-      int t3 = line.indexOf(delim, t2 + 1);
-      int t4 = line.indexOf(delim, t3 + 1);
-      int t5 = line.indexOf(delim, t4 + 1);
-
-      if (t1 != -1) {
-        AttendanceRecord rec;
-        rec.name = line.substring(0, t1);
-        rec.studentId = (t2 != -1) ? line.substring(t1 + 1, t2) : "";
-        rec.uid = (t2 != -1 && t3 != -1) ? line.substring(t2 + 1, t3) : ((t2 != -1) ? line.substring(t2 + 1) : "");
-        rec.inTime = (t3 != -1 && t4 != -1) ? line.substring(t3 + 1, t4) : ((t3 != -1) ? line.substring(t3 + 1) : "--");
-        if (t4 != -1 && t5 != -1) {
-          rec.outTime = line.substring(t4 + 1, t5);
-          rec.status = line.substring(t5 + 1);
-        } else if (t4 != -1) {
-          rec.outTime = line.substring(t4 + 1);
-        } else {
-          rec.outTime = "--";
-        }
-        rec.status.trim();
-        rec.name.trim();
-        rec.studentId.trim();
-        rec.uid.trim();
-        rec.inTime.trim();
-        rec.outTime.trim();
-        if (rec.inTime.length() > 0 && rec.inTime != "--") rec.inTimestamp = sessionStartTime;
-        else rec.inTimestamp = 0;
-        if (rec.outTime.length() > 0 && rec.outTime != "--") rec.outTimestamp = sessionStartTime;
-        else rec.outTimestamp = 0;
-        restoredRecords.push_back(rec);
-      }
-    }
-    f.close();
-  }
-
-  // 2. Client JSON payload backup if LittleFS file was empty
-  if (restoredRecords.empty() && server.hasArg("plain")) {
-    String body = server.arg("plain");
-    int recIdx = body.indexOf("\"records\"");
-    if (recIdx != -1) {
-      int openBrk = body.indexOf('[', recIdx);
-      int closeBrk = body.lastIndexOf(']');
-      if (openBrk != -1 && closeBrk > openBrk) {
-        String recsJson = body.substring(openBrk + 1, closeBrk);
-        int pos = 0;
-        while (pos < recsJson.length()) {
-          int startObj = recsJson.indexOf('{', pos);
-          if (startObj == -1) break;
-          int endObj = recsJson.indexOf('}', startObj);
-          if (endObj == -1) break;
-          String objStr = recsJson.substring(startObj + 1, endObj);
-          pos = endObj + 1;
-
-          auto getVal = [&](const String& key) -> String {
-            int k = objStr.indexOf("\"" + key + "\"");
-            if (k == -1) return "";
-            int colon = objStr.indexOf(':', k);
-            if (colon == -1) return "";
-            int q1 = objStr.indexOf('"', colon);
-            if (q1 == -1) return "";
-            int q2 = objStr.indexOf('"', q1 + 1);
-            if (q2 == -1) return "";
-            return objStr.substring(q1 + 1, q2);
-          };
-
-          String rName = getVal("name");
-          String rUid = getVal("uid");
-          String rId = getVal("student_id");
-          String rIn = getVal("time_in");
-          String rOut = getVal("time_out");
-          if (rName.length() > 0 || rUid.length() > 0) {
-            AttendanceRecord rec;
-            rec.name = rName;
-            rec.studentId = rId;
-            rec.uid = rUid;
-            rec.inTime = (rIn.length() > 0) ? rIn : "--";
-            rec.outTime = (rOut.length() > 0) ? rOut : "--";
-            rec.inTimestamp = sessionStartTime;
-            rec.outTimestamp = (rOut.length() > 0 && rOut != "--") ? sessionStartTime : 0;
-            restoredRecords.push_back(rec);
-          }
-        }
-      }
-    }
-  }
-
-  // 3. Fallback to active in-memory records if still available in RAM
-  if (!restoredRecords.empty()) {
-    attendanceRecords = restoredRecords;
-    saveCurrentSessionToHistory(); // Ensure flash file is created/synced!
-  } else if (attendanceRecords.size() > 0 && (targetItem->id == lastSavedSessionId || targetItem->id == activeResumedSessionId || attendanceRecords.size() == (size_t)targetItem->attendeeCount)) {
-    Serial.printf("[SESSION RESUMED] Preserving %d live attendance records from RAM\n", (int)attendanceRecords.size());
-    saveCurrentSessionToHistory(); // Ensure flash file is created/synced!
-  } else {
-    attendanceRecords.clear();
-  }
-
-  Serial.printf("[SESSION RESUMED] '%s' with %d attendees restored to live state (retained in history)\n",
-                sessionTitle.c_str(), (int)attendanceRecords.size());
-
-  // Return full JSON with records and metadata so frontend immediately populates
-  String json = "{";
-  json.reserve(attendanceRecords.size() * 128 + 256);
-  json += "\"success\":true,";
-  json += "\"message\":\"Session resumed successfully!\",";
-  json += "\"id\":\"" + escapeJson(targetItem->id) + "\",";
-  json += "\"title\":\"" + escapeJson(sessionTitle) + "\",";
-  json += "\"type\":\"" + escapeJson(sessionType) + "\",";
-  json += "\"grace_minutes\":" + String(sessionGraceMinutes) + ",";
-  json += "\"attendee_count\":" + String(attendanceRecords.size()) + ",";
-  json += "\"records\":[";
-  for (size_t i = 0; i < attendanceRecords.size(); i++) {
-    if (i > 0) json += ",";
-    json += "{";
-    json += "\"index\":" + String(i + 1) + ",";
-    json += "\"uid\":\"" + escapeJson(attendanceRecords[i].uid) + "\",";
-    json += "\"name\":\"" + escapeJson(attendanceRecords[i].name) + "\",";
-    json += "\"student_id\":\"" + escapeJson(attendanceRecords[i].studentId) + "\",";
-    json += "\"time_in\":\"" + escapeJson(attendanceRecords[i].inTime) + "\",";
-    json += "\"time_out\":\"" + escapeJson(attendanceRecords[i].outTime) + "\",";
-    json += "\"status\":\"" + escapeJson(attendanceRecords[i].status) + "\"";
-    json += "}";
-  }
-  json += "]}";
-  server.send(200, "application/json", json);
+  const auto* s = requestedArchive();
+  if (!s || !checkSessionStart()) return;
+  if (!sessions.resume(s->id, time(nullptr))) { storageError(); return; }
+  syncLiveMetadata(); sessionActive = true; wakeLcd();
+  beginStream("application/json");
+  server.sendContent("{\"success\":true,\"message\":\"Session resumed.\"," + sessionFields(sessions.live) + ",\"records\":[");
+  sendLiveRows(); server.sendContent("]}"); server.sendContent("");
 }
 
 void handleClearAllHistory() {
-  for (const auto& item : sessionHistory) {
-    String path = "/" + item.id + ".txt";
-    if (LittleFS.exists(path.c_str())) LittleFS.remove(path.c_str());
-    path = item.id + ".txt";
-    if (LittleFS.exists(path.c_str())) LittleFS.remove(path.c_str());
-  }
-  sessionHistory.clear();
-  if (LittleFS.exists("/history_idx.txt")) LittleFS.remove("/history_idx.txt");
-  if (LittleFS.exists("history_idx.txt")) LittleFS.remove("history_idx.txt");
-  server.send(200, "application/json", "{\"success\":true,\"message\":\"All session history cleared.\"}");
+  if (!sessions.clearHistory()) { apiError(sessions.find(sessions.live.id) ? 409 : 503, sessions.error.c_str()); return; }
+  server.send(200, "application/json", "{\"success\":true,\"message\":\"All history cleared.\"}");
 }
 
 void handleExportCsv() {
-  String csv = "Index,Attendee Name,ID Number,Card UID,Time IN,Time OUT,Status,Session Title\r\n";
-  csv.reserve(attendanceRecords.size() * 128 + 128);
-  for (size_t i = 0; i < attendanceRecords.size(); i++) {
-    const auto& r = attendanceRecords[i];
-    String status = "Checked In";
-    if (r.status.length() > 0) {
-      status = r.status;
-    } else if (r.inTime.length() > 0 && r.inTime != "--" && r.outTime.length() > 0 && r.outTime != "--") {
-      status = "Completed";
-    } else if (r.outTime.length() > 0 && r.outTime != "--") {
-      status = "Checked Out";
-    }
-    csv += String(i + 1) + ",";
-    csv += "\"" + escapeCsv(r.name) + "\",";
-    csv += "\"" + escapeCsv(r.studentId) + "\",";
-    csv += "\"" + escapeCsv(r.uid) + "\",";
-    csv += "\"" + escapeCsv(r.inTime) + "\",";
-    csv += "\"" + escapeCsv(r.outTime) + "\",";
-    csv += "\"" + escapeCsv(status) + "\",";
-    csv += "\"" + escapeCsv(sessionTitle) + "\"\r\n";
-  }
-
-  String filename = sanitizeFilename(sessionTitle) + ".csv";
-  server.sendHeader("Content-Disposition", "attachment; filename=\"" + filename + "\"");
-  server.send(200, "text/csv", csv);
+  beginCsv(sessionTitle);
+  for (unsigned i = 0; i < sessions.rows.size(); ++i) sendCsvRow(sessions.rows[i], i, sessionTitle);
+  server.sendContent("");
 }
 
 void handleRegisterStart() {
@@ -6605,6 +6125,7 @@ void handleRegisterStart() {
 
   regConflictName = "";
   regConflictId = "";
+  lastProcessedCardUid = "";
   regState = REG_WAITING;
   regStartMillis = millis();
   regResultUid = "";
@@ -6627,6 +6148,7 @@ void handleRegisterStatus() {
   else if (regState == REG_SAME_CARD) st = "same_card";
   else if (regState == REG_CONFLICT) st = "conflict";
   else if (regState == REG_TIMEOUT) st = "timeout";
+  else if (regState == REG_STORAGE_ERROR) st = "storage_error";
   else if (regState == REG_CANCELLED) st = "cancelled";
 
   String json = "{";
@@ -6670,41 +6192,38 @@ void handleDeleteCard() {
   }
   String uid = server.arg("uid");
   uid.trim();
-  bool found = false;
   for (auto it = registeredCards.begin(); it != registeredCards.end(); ++it) {
-    if (it->uid.equalsIgnoreCase(uid)) {
-      registeredCards.erase(it);
-      found = true;
-      break;
+    if (!it->uid.equalsIgnoreCase(uid)) continue;
+    RegisteredCard old = *it;
+    auto next = registeredCards.erase(it);
+    if (!saveRegisteredCards()) {
+      registeredCards.insert(next, old);
+      apiError(507, "Could not persist card deletion."); return;
     }
-  }
-  if (found) {
-    saveRegisteredCards();
     server.send(200, "application/json", "{\"success\":true,\"message\":\"Card deleted\"}");
-  } else {
-    server.send(404, "application/json", "{\"success\":false,\"message\":\"Card UID not found\"}");
+    return;
   }
+  apiError(404, "Card UID not found");
 }
 
 void handleClearCards() {
-  registeredCards.clear();
-  saveRegisteredCards();
-  Serial.println("[REGISTRATION] All cards cleared.");
+  std::vector<RegisteredCard> previous;
+  previous.swap(registeredCards);
+  if (!saveRegisteredCards()) {
+    previous.swap(registeredCards); apiError(507, "Could not clear the card registry."); return;
+  }
   server.send(200, "application/json", "{\"success\":true,\"message\":\"All registered cards deleted\"}");
 }
 
 void handleExportCardsCsv() {
-  String csv = "Index,Owner Name,ID Number,Card UID,Registered Date\r\n";
-  for (size_t i = 0; i < registeredCards.size(); i++) {
+  beginStream("text/csv", "registered_cards.csv");
+  server.sendContent("Index,Owner Name,ID Number,Card UID,Registered Date\r\n");
+  for (size_t i = 0; i < registeredCards.size(); ++i) {
     const auto& c = registeredCards[i];
-    csv += String(i + 1) + ",";
-    csv += "\"" + escapeCsv(c.name) + "\",";
-    csv += "\"" + escapeCsv(c.studentId) + "\",";
-    csv += "\"" + escapeCsv(c.uid) + "\",";
-    csv += "\"" + escapeCsv(c.regDate) + "\"\r\n";
+    server.sendContent(String(i + 1) + ",\"" + escapeCsv(c.name) + "\",\"" + escapeCsv(c.studentId) +
+      "\",\"" + escapeCsv(c.uid) + "\",\"" + escapeCsv(reportDateTime(c.regDate)) + "\"\r\n");
   }
-  server.sendHeader("Content-Disposition", "attachment; filename=\"registered_cards.csv\"");
-  server.send(200, "text/csv", csv);
+  server.sendContent("");
 }
 
 void handleCaptivePortalRedirect() {
@@ -6754,29 +6273,17 @@ void setup() {
     rfid.PCD_SetAntennaGain(MFRC522::RxGain_max); // Maximize RF antenna gain
   }
 
-  // Initialize LittleFS Flash Storage (mount or auto-format on first use)
-  bool fsMounted = LittleFS.begin(false);
-  if (!fsMounted) {
-    Serial.println("[FS] Initial mount failed. Formatting LittleFS partition...");
-    LittleFS.format();
-    fsMounted = LittleFS.begin(true);
-  }
-  if (!fsMounted) {
-    Serial.println("[FS] Retrying mount with explicit partition label 'spiffs'...");
-    fsMounted = LittleFS.begin(true, "/littlefs", 10, "spiffs");
-  }
+  fsMounted = mountAttendanceStorage();
+  if (fsMounted) sessions.open();
+  if (!sessions.available) Serial.println(sessions.error.c_str());
+  if (!sessions.notice.empty()) Serial.println(sessions.notice.c_str());
 
-  if (fsMounted) {
-    Serial.printf("[FS] LittleFS Mounted Successfully! Total: %u bytes, Used: %u bytes\n",
-                  (unsigned int)LittleFS.totalBytes(), (unsigned int)LittleFS.usedBytes());
-    loadHistoryIndex();
-  } else {
-    Serial.println("[FS ERROR] LittleFS Mount Failed completely!");
-  }
+  if (sessions.hasDraft()) syncLiveMetadata();
   loadRegisteredCards();
 
   // Load System Settings from NVS (including active Wi-Fi pass)
   loadSystemSettings();
+  applyLcdPwm(lcdActiveBrightness);
 
   // Configure Wi-Fi Access Point (supports up to 8 stations)
   WiFi.mode(WIFI_AP);
@@ -6798,6 +6305,7 @@ void setup() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/status", HTTP_GET, handleStatus);
   server.on("/api/time", HTTP_POST, handleSetTime);
+  server.on("/api/session/recover", HTTP_POST, handleRecoverSession);
   server.on("/api/session/start", HTTP_POST, handleStartSession);
   server.on("/api/session/stop", HTTP_POST, handleStopSession);
   server.on("/api/session/toggle_mode", HTTP_POST, handleToggleMode);
@@ -6857,6 +6365,19 @@ void setup() {
 // -----------------------------------------------------------------------------
 // MAIN LOOP
 // -----------------------------------------------------------------------------
+void scanStorageError(const String& uid, const String& name, const String& reason) {
+  lastProcessedCardUid = "";
+  lastScan = {uid, name, getCurrentTime12h(), "StorageError", false, false, reason, millis()};
+  Serial.println("[STORAGE] " + reason);
+  wakeLcd();
+  if (lcdAvailable) {
+    lcd.clear(); lcd.print(centerText("SAVE FAILED"));
+    lcd.setCursor(0, 1); lcd.print(centerText("PLEASE RETRY"));
+    lcdMessageUntil = millis() + 3000;
+  }
+  triggerRgbFeedback(RGB_FEEDBACK_REJECTED);
+}
+
 void loop() {
   // 1. Process Captive Portal DNS requests
   dnsServer.processNextRequest();
@@ -6865,7 +6386,7 @@ void loop() {
   server.handleClient();
 
   // 3. Status LED blink off
-  if (ledOffMillis > 0 && millis() >= ledOffMillis) {
+  if (ledOffMillis && (int32_t)(millis() - ledOffMillis) >= 0) {
     digitalWrite(STATUS_LED, LOW);
     ledOffMillis = 0;
   }
@@ -6893,6 +6414,9 @@ void loop() {
   }
   lastPhysicalScanAttempt = millis();
 
+  // Do not debounce a card against an idle tap or a previous session.
+  if (!sessionActive && regState != REG_WAITING) return;
+
   // 7. Check for RFID Card Tap
   if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) {
     return;
@@ -6908,7 +6432,6 @@ void loop() {
   // Smart Per-Card Debounce Check:
   // If the EXACT SAME card is held against the reader, suppress spamming scans.
   // If a DIFFERENT card is tapped, process IMMEDIATELY with ZERO debounce delay!
-  static String lastProcessedCardUid = "";
   if (uid == lastProcessedCardUid && (millis() - lastCardTapMillis < cardDebounceMs)) {
     return;
   }
@@ -6997,7 +6520,13 @@ void loop() {
     newCard.studentId = regCandidateId;
     newCard.regDate = getCurrentTimeString();
     registeredCards.push_back(newCard);
-    saveRegisteredCards();
+    if (!saveRegisteredCards()) {
+      registeredCards.pop_back();
+      regState = REG_STORAGE_ERROR;
+      regResultMsg = "Could not save the card to flash. Retry registration.";
+      scanStorageError(uid, regCandidateName, regResultMsg);
+      return;
+    }
 
     regResultUid = uid;
     regResultMsg = "Card registered to " + regCandidateName;
@@ -7050,148 +6579,23 @@ void loop() {
   time_t nowTs = time(nullptr);
 
   // ---------------------------------------------------------------------------
-  // CASE D: CHECK FOR EXISTING ATTENDEE RECORD & DUPLICATES
-  // Requirement: Repeated cards listed as ONE
-  // ---------------------------------------------------------------------------
-  AttendanceRecord* existingRec = nullptr;
-  for (auto& rec : attendanceRecords) {
-    if (rec.uid.equalsIgnoreCase(uid)) {
-      existingRec = &rec;
-      break;
-    }
+  auto result = sessions.tap(uid.c_str(), attendeeName.c_str(), attendeeId.c_str(), scanTime.c_str(), nowTs);
+  if (result == attendance::Tap::Failed) {
+    scanStorageError(uid, attendeeName, sessions.error.c_str());
+    return;
   }
-
-  if (sessionType == "Entrance") {
-    bool isLate = false;
-    if (sessionGraceMinutes > 0 && sessionStartTime > 0) {
-      time_t cutoff = sessionStartTime + ((time_t)sessionGraceMinutes * 60);
-      if (nowTs > cutoff) isLate = true;
-    }
-    String statusStr = isLate ? "Late" : "On Time";
-
-    if (existingRec != nullptr) {
-      if (existingRec->inTime.length() > 0 && existingRec->inTime != "--") {
-        // Repeated Entrance Tap!
-        lastScan.uid = uid;
-        lastScan.name = existingRec->name;
-        lastScan.timeStr = existingRec->inTime;
-        lastScan.type = "Entrance";
-        lastScan.isDuplicate = true;
-        lastScan.isRegistered = regStatus;
-        lastScan.message = "Repeated Tap: " + existingRec->name + " already checked in at " + existingRec->inTime + " (Listed as 1 entry)";
-        lastScan.scanMillis = millis();
-        Serial.printf("[ATTENDANCE] Repeated Entrance tap ignored for '%s'. Already logged at %s\n",
-                      existingRec->name.c_str(), existingRec->inTime.c_str());
-        showLcdDuplicate(existingRec->name);
-        triggerRgbFeedback(RGB_FEEDBACK_DUPLICATE);
-        return;
-      } else {
-        // Had an exit record earlier, now logs entrance
-        existingRec->inTime = scanTime;
-        existingRec->inTimestamp = nowTs;
-        if (existingRec->status != "Late") existingRec->status = statusStr;
-        lastScan.uid = uid;
-        lastScan.name = existingRec->name;
-        lastScan.timeStr = scanTime;
-        lastScan.type = isLate ? "Late" : "Entrance";
-        lastScan.isDuplicate = false;
-        lastScan.isRegistered = regStatus;
-        lastScan.message = isLate ? ("Recorded Late: " + existingRec->name + " at " + scanTime) : ("Recorded Entrance: " + existingRec->name + " at " + scanTime);
-        lastScan.scanMillis = millis();
-        Serial.printf("[ATTENDANCE IN UPDATED] %s at %s (%s)\n", existingRec->name.c_str(), scanTime.c_str(), statusStr.c_str());
-        showLcdAttendance("Entrance", existingRec->name, isLate ? "LATE" : "");
-        triggerRgbFeedback(RGB_FEEDBACK_RECORDED);
-        return;
-      }
-    } else {
-      // First time attendee in this session
-      AttendanceRecord rec;
-      rec.uid = uid;
-      rec.name = attendeeName;
-      rec.studentId = attendeeId;
-      rec.inTime = scanTime;
-      rec.outTime = "--";
-      rec.inTimestamp = nowTs;
-      rec.outTimestamp = 0;
-      rec.status = statusStr;
-      attendanceRecords.push_back(rec);
-
-      lastScan.uid = uid;
-      lastScan.name = attendeeName;
-      lastScan.timeStr = scanTime;
-      lastScan.type = isLate ? "Late" : "Entrance";
-      lastScan.isDuplicate = false;
-      lastScan.isRegistered = regStatus;
-      lastScan.message = isLate ? ("Recorded Late: " + attendeeName + " at " + scanTime) : ("Recorded Entrance: " + attendeeName + " at " + scanTime);
-      lastScan.scanMillis = millis();
-      Serial.printf("[ATTENDANCE RECORDED] #%d (Entrance): %s [%s] at %s (%s)\n",
-                    attendanceRecords.size(), attendeeName.c_str(), uid.c_str(), scanTime.c_str(), statusStr.c_str());
-      showLcdAttendance("Entrance", attendeeName, isLate ? "LATE" : "");
-      triggerRgbFeedback(RGB_FEEDBACK_RECORDED);
-      return;
-    }
-  } else {
-    // Mode is "Exit"
-    if (existingRec != nullptr) {
-      if (existingRec->outTime.length() > 0 && existingRec->outTime != "--") {
-        // Repeated Exit Tap!
-        lastScan.uid = uid;
-        lastScan.name = existingRec->name;
-        lastScan.timeStr = existingRec->outTime;
-        lastScan.type = "Exit";
-        lastScan.isDuplicate = true;
-        lastScan.isRegistered = regStatus;
-        lastScan.message = "Repeated Tap: " + existingRec->name + " already checked out at " + existingRec->outTime + " (Listed as 1 entry)";
-        lastScan.scanMillis = millis();
-        Serial.printf("[ATTENDANCE] Repeated Exit tap ignored for '%s'. Already logged at %s\n",
-                      existingRec->name.c_str(), existingRec->outTime.c_str());
-        showLcdDuplicate(existingRec->name);
-        triggerRgbFeedback(RGB_FEEDBACK_DUPLICATE);
-        return;
-      } else {
-        // Update exit time
-        existingRec->outTime = scanTime;
-        existingRec->outTimestamp = nowTs;
-        if (existingRec->status != "Late") existingRec->status = "Completed";
-        lastScan.uid = uid;
-        lastScan.name = existingRec->name;
-        lastScan.timeStr = scanTime;
-        lastScan.type = "Exit";
-        lastScan.isDuplicate = false;
-        lastScan.isRegistered = regStatus;
-        lastScan.message = "Recorded Exit: " + existingRec->name + " at " + scanTime;
-        lastScan.scanMillis = millis();
-        Serial.printf("[ATTENDANCE OUT UPDATED] %s at %s\n", existingRec->name.c_str(), scanTime.c_str());
-        showLcdAttendance("Exit", existingRec->name);
-        triggerRgbFeedback(RGB_FEEDBACK_RECORDED);
-        return;
-      }
-    } else {
-      // Tapped exit directly without prior entrance record
-      AttendanceRecord rec;
-      rec.uid = uid;
-      rec.name = attendeeName;
-      rec.studentId = attendeeId;
-      rec.inTime = "--";
-      rec.outTime = scanTime;
-      rec.inTimestamp = 0;
-      rec.outTimestamp = nowTs;
-      rec.status = "Checked Out";
-      attendanceRecords.push_back(rec);
-
-      lastScan.uid = uid;
-      lastScan.name = attendeeName;
-      lastScan.timeStr = scanTime;
-      lastScan.type = "Exit";
-      lastScan.isDuplicate = false;
-      lastScan.isRegistered = regStatus;
-      lastScan.message = "Recorded Exit: " + attendeeName + " at " + scanTime;
-      lastScan.scanMillis = millis();
-      Serial.printf("[ATTENDANCE RECORDED] #%d (Exit): %s [%s] at %s\n",
-                    attendanceRecords.size(), attendeeName.c_str(), uid.c_str(), scanTime.c_str());
-      showLcdAttendance("Exit", attendeeName);
-      triggerRgbFeedback(RGB_FEEDBACK_RECORDED);
-      return;
-    }
+  const auto& record = *sessions.findRow(uid.c_str());
+  if (result == attendance::Tap::Duplicate) {
+    String previous = (sessionType == "Entrance" ? record.inTime : record.outTime).c_str();
+    lastScan = {uid, record.name.c_str(), previous, sessionType, true, regStatus,
+                "Repeated Tap: " + String(record.name.c_str()) + " already logged at " + previous, millis()};
+    showLcdDuplicate(record.name.c_str()); triggerRgbFeedback(RGB_FEEDBACK_DUPLICATE);
+    return;
   }
+  bool late = result == attendance::Tap::Late;
+  String type = late ? "Late" : sessionType;
+  lastScan = {uid, record.name.c_str(), scanTime, type, false, regStatus,
+              "Recorded " + type + ": " + record.name.c_str() + " at " + scanTime, millis()};
+  showLcdAttendance(sessionType, record.name.c_str(), late ? "LATE" : "");
+  triggerRgbFeedback(RGB_FEEDBACK_RECORDED);
 }

@@ -16,6 +16,7 @@ __pycache__/
 check_*.py
 generate_kicad_project.py
 tools/*.py
+!tools/sync_web_ui.py
 
 # Scratch & Temporary Files
 scratch/
@@ -53,7 +54,6 @@ test_bt/
 # Root Redundant Duplicates
 /ESP32_RFID_Attendance.ino
 /attendance_terminal_enclosure_concept.jpg
-/upload_to_esp32.bat
 
 # Editor & OS Files
 .vscode/

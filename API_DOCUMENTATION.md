@@ -13,7 +13,7 @@
 3. [System & Device Health APIs](#3-system--device-health-apis)
 4. [Active Attendance Session APIs](#4-active-attendance-session-apis)
 5. [Live Roster & Manual Attendance APIs](#5-live-roster--manual-attendance-apis)
-6. [Session History APIs (Max 5 Sessions)](#6-session-history-apis-max-5-sessions)
+6. [Session History APIs](#6-session-history-apis)
 7. [Card Database & Registration APIs](#7-card-database--registration-apis)
 8. [Hardware, Display & Peripherals APIs](#8-hardware-display--peripherals-apis)
 9. [Settings & Configuration APIs](#9-settings--configuration-apis)
@@ -65,6 +65,13 @@ Retrieves real-time system state, time, active session details, LittleFS storage
   "time_set": true,
   "current_time": "2026-11-14 17:30:00",
   "session_active": true,
+  "session_id": "sess_1794648600_123",
+  "session_revision": 12,
+  "session_saved": false,
+  "recovery_available": false,
+  "storage_ready": true,
+  "storage_error": "",
+  "storage_notice": "",
   "session_type": "Entrance",
   "session_title": "Morning Assembly",
   "require_registration": false,
@@ -163,22 +170,22 @@ Erases all registered cards, deletes session history, clears NVS settings, and r
 ## 4. Active Attendance Session APIs
 
 ### 4.1 Start Session
-Activates the RFID scanner for attendance recording.
+Starts an empty roster with a new device-generated ID after clock sync. An existing live or interrupted session returns HTTP 409.
 
 * **Method**: `POST`
 * **Path**: `/api/session/start`
-* **Request Body (JSON)**:
+* **Form parameters (also accepted in the query string)**:
 ```json
 {
   "title": "Computer Science 101",
   "type": "Entrance",
-  "clear_previous": "0"
+  "grace_minutes": "15"
 }
 ```
 * **Parameters**:
   * `title` *(string, required)*: Name/title of the attendance session.
   * `type` *(string, required)*: Mode — `"Entrance"` or `"Exit"`.
-  * `clear_previous` *(string, optional)*: Set to `"1"` to wipe live roster before starting; `"0"` to preserve.
+  * `grace_minutes` optionally sets the late-arrival cutoff. New sessions always start empty.
 * **Response `200 OK`**:
 ```json
 {
@@ -192,7 +199,7 @@ Activates the RFID scanner for attendance recording.
 ---
 
 ### 4.2 Stop Session
-Deactivates the live attendance session.
+Commits all changes under the current session ID and closes the live session. A write failure leaves the session open for retry.
 
 * **Method**: `POST`
 * **Path**: `/api/session/stop`
@@ -260,7 +267,7 @@ Resets the live attendance table without ending the session.
 ---
 
 ### 4.6 Save Session to History
-Saves the live attendance session to LittleFS history (FIFO queue of max 5 sessions).
+Publishes a snapshot under the live session ID. A later save or End updates that same archive. A failed write returns an error and leaves the current session available.
 
 * **Method**: `POST`
 * **Path**: `/api/session/save`
@@ -274,6 +281,12 @@ Saves the live attendance session to LittleFS history (FIFO queue of max 5 sessi
 ```
 
 ---
+
+### 4.7 Continue after an interrupted session
+
+Each accepted tap is committed on the ESP32 before success feedback. After reboot, poll `GET /api/status`. When `recovery_available` is true, synchronize the device clock, then send `POST /api/session/recover` with form field `id` equal to `session_id`. The roster, mode and original grace deadline are restored. The dashboard offers this action on the entrance screen.
+
+Save, stop, clear and mode changes accept an optional `session_id` field. A stale ID returns HTTP 409. Use `session_saved` for the Save/End button and `session_revision` to refresh the roster after a scan or mode change. Storage errors use `success: false` and a human-readable `message`. Inspect `storage_notice` for low-storage evictions.
 
 ## 5. Live Roster & Manual Attendance APIs
 
@@ -360,10 +373,10 @@ Deletes an accidental or incorrect attendance scan entry from the active session
 
 ---
 
-## 6. Session History APIs (Max 5 Sessions)
+## 6. Session History APIs
 
 ### 6.1 List Saved Sessions
-Returns list of up to 5 saved historical sessions.
+Lists valid archives, newest session first. When space runs low, the device removes the oldest completed archive eligible for deletion. It protects the active session and card registry.
 
 * **Method**: `GET`
 * **Path**: `/api/history`
@@ -414,11 +427,11 @@ Retrieves attendee records for a specific historical session.
 ---
 
 ### 6.3 Resume Saved Session (Continue Session)
-Restores a historical session into live scanner memory to continue attendance logging.
+Validates the selected archive by ID and opens it for continued attendance after clock sync. End the current session first. Modern archives retain the original grace deadline. Older archives lack an exact start timestamp, so their grace interval starts when resumed.
 
 * **Method**: `POST`
 * **Path**: `/api/history/resume`
-* **Request Body (JSON) or Query Parameter**:
+* **Form field or query parameter**:
 ```json
 {
   "id": "sess_1794648600_123"
@@ -793,7 +806,7 @@ Retrieves all system settings in a single JSON call.
 ---
 
 ### 10.4 Full System Backup (JSON)
-Downloads all registered cards, session metadata, and system configuration.
+Streams registered cards, settings and saved sessions. Each saved session contains its attendee `records`. The separate `active_session` field contains the active or interrupted roster, or `null`.
 
 * **Method**: `GET`
 * **Path**: `/api/system/backup.json`
